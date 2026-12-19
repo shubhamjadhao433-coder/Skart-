@@ -1,0 +1,6 @@
+{
+  "name": "SKART",
+  "description": "Shop Anything, Anywhere — SKART multi-category e-commerce storefront (Phase 1 Customer Frontend).",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

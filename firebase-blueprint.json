@@ -1,0 +1,290 @@
+{
+  "entities": {
+    "AdminMember": {
+      "title": "AdminMember",
+      "description": "Trusted admin role assignment keyed by Firebase Auth UID. Client writes forbidden.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "email": { "type": "string", "minLength": 3, "maxLength": 200 },
+        "role": { "type": "string", "enum": ["super_admin", "ops_admin"] },
+        "grantedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "role", "grantedAt"]
+    },
+    "User": {
+      "title": "User",
+      "description": "Customer account profile keyed by Auth UID. Role is immutable and always created as 'customer'.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "email": { "type": "string", "minLength": 3, "maxLength": 200 },
+        "phone": { "type": "string", "maxLength": 20 },
+        "role": { "type": "string", "enum": ["customer", "admin"] },
+        "preferredCity": { "type": "string", "maxLength": 80 },
+        "preferredPincode": { "type": "string", "pattern": "^[0-9]{6}$", "maxLength": 6 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "name", "email", "role", "createdAt", "updatedAt"]
+    },
+    "Category": {
+      "title": "Category",
+      "description": "Storefront category document (publicly readable when active; admin-only writes).",
+      "type": "object",
+      "properties": {
+        "categoryId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "name": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "image": { "type": "string", "maxLength": 500 },
+        "slug": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "isActive": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["categoryId", "name", "slug", "isActive", "updatedAt"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Customer-facing product catalog document (no wholesale cost or supplier credentials; admin-only writes).",
+      "type": "object",
+      "properties": {
+        "productId": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "name": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "description": { "type": "string", "maxLength": 4000 },
+        "categoryId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "images": { "type": "array" },
+        "sellingPrice": { "type": "number" },
+        "compareAtPrice": { "type": "number" },
+        "variants": { "type": "array" },
+        "isActive": { "type": "boolean" },
+        "isDemoData": { "type": "boolean" },
+        "supplierId": { "type": "string", "maxLength": 80 },
+        "supplierProductId": { "type": "string", "maxLength": 120 },
+        "supplierSKU": { "type": "string", "maxLength": 120 },
+        "importStatus": { "type": "string", "enum": ["IMPORTING", "IMPORTED_DRAFT", "ALREADY_IMPORTED", "IMPORT_FAILED", "NEEDS_CATEGORY_MAPPING", "NEEDS_ADMIN_REVIEW"] },
+        "publicationStatus": { "type": "string", "enum": ["DRAFT", "PUBLISHED", "ARCHIVED"] },
+        "sourceImageAttribution": { "type": "array" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["productId", "name", "categoryId", "sellingPrice", "compareAtPrice", "isActive", "createdAt", "updatedAt"]
+    },
+    "ProductVariant": {
+      "title": "ProductVariant",
+      "description": "Admin-only imported supplier variant record storing private supplierCost, SKU, stock, and shipping verification status.",
+      "type": "object",
+      "properties": {
+        "variantId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "productId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "supplierId": { "type": "string", "maxLength": 80 },
+        "supplierVariantId": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "supplierSKU": { "type": "string", "maxLength": 120 },
+        "variantName": { "type": "string", "maxLength": 200 },
+        "attributes": { "type": "object" },
+        "supplierCost": { "type": "number" },
+        "currency": { "type": "string", "enum": ["INR", "USD"] },
+        "stockStatus": { "type": "string", "enum": ["IN_STOCK", "LOW_STOCK", "OUT_OF_STOCK", "UNKNOWN"] },
+        "shippingStatus": { "type": "string", "enum": ["SHIPPING_AVAILABLE", "SHIPPING_UNAVAILABLE", "SHIPPING_UNKNOWN", "PINCODE_NOT_VERIFIED", "QUOTE_EXPIRED"] },
+        "isActive": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["variantId", "productId", "supplierVariantId", "supplierCost", "currency", "stockStatus", "shippingStatus", "isActive", "updatedAt"]
+    },
+    "Supplier": {
+      "title": "Supplier",
+      "description": "Private supplier adapter record (Admin / Cloud Functions only).",
+      "type": "object",
+      "properties": {
+        "supplierId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "supplierName": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "integrationStatus": { "type": "string", "enum": ["disabled_not_configured", "configured_inactive", "connected", "error"] },
+        "isActive": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["supplierId", "supplierName", "integrationStatus", "isActive", "updatedAt"]
+    },
+    "SupplierProduct": {
+      "title": "SupplierProduct",
+      "description": "Private supplier SKU and wholesale cost mapping (Admin / Cloud Functions only).",
+      "type": "object",
+      "properties": {
+        "supplierProductId": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "productId": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "skartProductId": { "type": "string", "maxLength": 120 },
+        "supplierId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "externalProductId": { "type": "string", "maxLength": 120 },
+        "externalSKU": { "type": "string", "maxLength": 120 },
+        "supplierSKU": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "supplierCost": { "type": "number" },
+        "supplierVariantId": { "type": "string", "maxLength": 120 },
+        "lastImportedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["supplierProductId", "productId", "supplierId", "supplierSKU", "supplierCost", "updatedAt"]
+    },
+    "Cart": {
+      "title": "Cart",
+      "description": "Customer cart document keyed strictly by Auth UID.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "items": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "items", "updatedAt"]
+    },
+    "Wishlist": {
+      "title": "Wishlist",
+      "description": "Customer wishlist document keyed strictly by Auth UID.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "productIds": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "productIds", "updatedAt"]
+    },
+    "Order": {
+      "title": "Order",
+      "description": "Customer order draft (pending_verification, serverVerified=false on client create).",
+      "type": "object",
+      "properties": {
+        "orderId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "userId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "items": { "type": "array" },
+        "deliveryAddress": { "type": "object" },
+        "subtotal": { "type": "number" },
+        "deliveryCharge": { "type": "number" },
+        "totalAmount": { "type": "number" },
+        "paymentMethod": { "type": "string", "enum": ["upi", "cod"] },
+        "paymentStatus": { "type": "string" },
+        "orderStatus": { "type": "string" },
+        "serverVerified": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["orderId", "userId", "subtotal", "deliveryCharge", "totalAmount", "paymentMethod", "paymentStatus", "orderStatus", "serverVerified", "createdAt", "updatedAt"]
+    },
+    "SupplierCredentialRef": {
+      "title": "SupplierCredentialRef",
+      "description": "Secret Manager reference identifier only (admin-only). Plaintext API secrets forbidden by security rules.",
+      "type": "object",
+      "properties": {
+        "supplierId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "credentialReference": { "type": "string", "maxLength": 160 },
+        "status": { "type": "string", "enum": ["not_configured", "reference_saved", "verified", "invalid", "disabled"] },
+        "configuredAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["supplierId", "credentialReference", "status", "configuredAt"]
+    },
+    "ProductSupplierMapping": {
+      "title": "ProductSupplierMapping",
+      "description": "Multi-supplier priority routing mapping between SKART products and supplier SKUs (admin-only).",
+      "type": "object",
+      "properties": {
+        "skartProductId": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "supplierId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "supplierProductId": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "supplierVariantId": { "type": "string", "maxLength": 120 },
+        "supplierSKU": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "priority": { "type": "number" },
+        "isActive": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["skartProductId", "supplierId", "supplierProductId", "supplierSKU", "priority", "isActive", "updatedAt"]
+    },
+    "InventoryRecord": {
+      "title": "InventoryRecord",
+      "description": "Supplier-specific available SKU stock synchronized without altering SKART selling prices (admin-only).",
+      "type": "object",
+      "properties": {
+        "skartProductId": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "supplierId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "supplierSKU": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "availableQuantity": { "type": "number" },
+        "lastUpdatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["skartProductId", "supplierId", "supplierSKU", "availableQuantity", "lastUpdatedAt"]
+    },
+    "SupplierOrder": {
+      "title": "SupplierOrder",
+      "description": "Split supplier fulfilment order plan linked to a parent SKART order with immutable idempotency key (admin-only, no delete).",
+      "type": "object",
+      "properties": {
+        "skartOrderId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "supplierId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "externalOrderId": { "type": "string", "maxLength": 120 },
+        "idempotencyKey": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "orderStatus": { "type": "string" },
+        "trackingNumber": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["skartOrderId", "supplierId", "idempotencyKey", "orderStatus", "createdAt", "updatedAt"]
+    },
+    "ApiLog": {
+      "title": "ApiLog",
+      "description": "Append-only, immutable supplier API operation and error logs (admin-only read/create; updates and deletes forbidden).",
+      "type": "object",
+      "properties": {
+        "supplierId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "operation": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "status": { "type": "string", "enum": ["ok", "warning", "error", "blocked"] },
+        "errorCode": { "type": "string", "maxLength": 60 },
+        "message": { "type": "string", "maxLength": 400 },
+        "timestamp": { "type": "string", "format": "date-time" }
+      },
+      "required": ["supplierId", "operation", "status", "message", "timestamp"]
+    },
+    "SupplierShippingQuote": {
+      "title": "SupplierShippingQuote",
+      "description": "Admin-only verified supplier shipping availability and freight quote results (never exposes unverified estimates to customers).",
+      "type": "object",
+      "properties": {
+        "supplierId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "productId": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "variantId": { "type": "string", "maxLength": 120 },
+        "SKU": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "originCountry": { "type": "string", "pattern": "^[A-Z]{2}$", "maxLength": 2 },
+        "destinationCountry": { "type": "string", "pattern": "^[A-Z]{2}$", "maxLength": 2 },
+        "pincode": { "type": "string", "maxLength": 12 },
+        "logisticsName": { "type": "string", "maxLength": 160 },
+        "shippingCost": { "type": ["number", "null"] },
+        "currency": { "type": "string", "maxLength": 12 },
+        "estimatedDelivery": { "type": "string", "maxLength": 120 },
+        "verificationStatus": { "type": "string", "enum": ["SHIPPING_AVAILABLE", "SHIPPING_UNAVAILABLE", "SHIPPING_UNKNOWN", "PINCODE_NOT_VERIFIED", "QUOTE_EXPIRED"] },
+        "pincodeVerified": { "type": "boolean" },
+        "unavailableReason": { "type": "string", "maxLength": 400 },
+        "sourceEndpoint": { "type": "string", "maxLength": 200 },
+        "checkedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["supplierId", "productId", "SKU", "originCountry", "destinationCountry", "verificationStatus", "checkedAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{uid}": { "schema": { "$ref": "#/entities/AdminMember" }, "description": "Admin directory (no client writes)." },
+    "/users/{userId}": { "schema": { "$ref": "#/entities/User" }, "description": "Customer accounts with immutable customer role." },
+    "/users/{userId}/private/{docId}": { "description": "Isolated customer PII address sub-document." },
+    "/categories/{categoryId}": { "schema": { "$ref": "#/entities/Category" }, "description": "Public storefront categories (admin writes)." },
+    "/products/{productId}": { "schema": { "$ref": "#/entities/Product" }, "description": "Public storefront products (admin writes)." },
+    "/suppliers/{supplierId}": { "schema": { "$ref": "#/entities/Supplier" }, "description": "Private supplier configurations (admin/functions only)." },
+    "/supplierProducts/{supplierProductId}": { "schema": { "$ref": "#/entities/SupplierProduct" }, "description": "Private supplier SKU and cost mappings (admin/functions only)." },
+    "/productVariants/{variantId}": { "schema": { "$ref": "#/entities/ProductVariant" }, "description": "Admin-only imported product variants containing private supplierCost, SKU, stock, and shipping statuses." },
+    "/carts/{userId}": { "schema": { "$ref": "#/entities/Cart" }, "description": "Owner-isolated shopping cart." },
+    "/wishlists/{userId}": { "schema": { "$ref": "#/entities/Wishlist" }, "description": "Owner-isolated wishlist." },
+    "/orders/{orderId}": { "schema": { "$ref": "#/entities/Order" }, "description": "Customer order drafts and statuses." },
+    "/orders/{orderId}/items/{itemId}": { "description": "Normalized order line items subcollection." },
+    "/shippingMethods/{methodId}": { "description": "Public shipping lane configs." },
+    "/pincodeRules/{pincode}": { "description": "Public PIN code serviceability & COD rules." },
+    "/settings/{settingId}": { "description": "Admin-controlled global COD policy and storefront settings." },
+    "/supplierCredentials/{supplierId}": { "schema": { "$ref": "#/entities/SupplierCredentialRef" }, "description": "Admin-only Secret Manager references (no plaintext secrets)." },
+    "/productSupplierMappings/{mappingId}": { "schema": { "$ref": "#/entities/ProductSupplierMapping" }, "description": "Admin-only multi-supplier priority mappings." },
+    "/inventory/{inventoryId}": { "schema": { "$ref": "#/entities/InventoryRecord" }, "description": "Admin-only supplier stock levels." },
+    "/supplierOrders/{supplierOrderId}": { "schema": { "$ref": "#/entities/SupplierOrder" }, "description": "Admin-only split fulfilment order plans with idempotency keys." },
+    "/apiLogs/{logId}": { "schema": { "$ref": "#/entities/ApiLog" }, "description": "Admin-only immutable API error and operation logs." },
+    "/cjAuthState/{docId}": { "description": "Server-only CJdropshipping access/refresh token cache (all client reads/writes denied)." },
+    "/supplierSyncMeta/{supplierId}": { "description": "Admin-readable supplier sync timestamps and non-secret connection status (server writes only)." },
+    "/supplierCategories/{categoryId}": { "description": "Admin-only mapped external supplier category records." },
+    "/supplierShippingQuotes/{quoteId}": { "schema": { "$ref": "#/entities/SupplierShippingQuote" }, "description": "Admin-only verified CJ India shipping availability and freight quotes." }
+  }
+}
