@@ -45,7 +45,7 @@ export const OPTIONAL_INTEGRATION_BLUEPRINTS: readonly IntegrationBlueprint[] = 
     category: 'supplier',
     requiredServerSecrets: ['CJ_API_EMAIL', 'CJ_API_KEY', 'CJ_WEBHOOK_SECRET'],
     enableFlagName: 'ENABLE_CJ_INTEGRATION',
-    demoFallbackNote: 'Using clearly labelled demo products until server credentials are configured.',
+    demoFallbackNote: 'Configure server credentials to enable live CJdropshipping sync.',
   },
   {
     key: 'indian_domestic',
@@ -53,7 +53,7 @@ export const OPTIONAL_INTEGRATION_BLUEPRINTS: readonly IntegrationBlueprint[] = 
     category: 'supplier',
     requiredServerSecrets: ['INDIAN_SUPPLIER_API_KEY', 'INDIAN_SUPPLIER_WEBHOOK_SECRET'],
     enableFlagName: 'ENABLE_INDIAN_SUPPLIER_INTEGRATION',
-    demoFallbackNote: 'Using clearly labelled demo products until server credentials are configured.',
+    demoFallbackNote: 'Configure server credentials to enable live Indian warehouse sync.',
   },
   {
     key: 'authorized_brand',
@@ -61,7 +61,7 @@ export const OPTIONAL_INTEGRATION_BLUEPRINTS: readonly IntegrationBlueprint[] = 
     category: 'supplier',
     requiredServerSecrets: ['BRAND_PARTNER_API_TOKEN'],
     enableFlagName: 'ENABLE_BRAND_PARTNER_INTEGRATION',
-    demoFallbackNote: 'Using clearly labelled demo products until server credentials are configured.',
+    demoFallbackNote: 'Configure server credentials to enable authorized brand partner sync.',
   },
   {
     key: 'payment_gateway',
@@ -69,7 +69,7 @@ export const OPTIONAL_INTEGRATION_BLUEPRINTS: readonly IntegrationBlueprint[] = 
     category: 'payment',
     requiredServerSecrets: ['PAYMENT_GATEWAY_KEY_ID', 'PAYMENT_GATEWAY_KEY_SECRET'],
     enableFlagName: 'ENABLE_PAYMENT_GATEWAY',
-    demoFallbackNote: 'No live payment capture occurs — checkout saves pending-verification drafts only.',
+    demoFallbackNote: 'Orders remain pending verification until server payment credentials are configured.',
   },
 ] as const;
 
@@ -83,7 +83,7 @@ export interface EvaluateIntegrationStatusInput {
 }
 
 /**
- * Pure helper for the future Admin Panel to render honest integration status badges.
+ * Pure helper for the Admin Panel to render honest integration status badges.
  * Integrations ALWAYS remain disabled unless ALL required server secrets exist AND
  * an administrator explicitly enables the integration.
  */
@@ -107,7 +107,7 @@ export function evaluateIntegrationStatus(
       enabled: false,
       configured,
       state: 'error',
-      badgeLabel: 'Connection Error',
+      badgeLabel: 'Authentication Failed',
       requiredServerSecrets: blueprint.requiredServerSecrets,
       enableFlagName: blueprint.enableFlagName,
       usingDemoFallback: true,
@@ -125,11 +125,11 @@ export function evaluateIntegrationStatus(
       enabled: false,
       configured: false,
       state: 'disabled_not_configured',
-      badgeLabel: 'Disabled — Not Configured',
+      badgeLabel: 'Not Configured',
       requiredServerSecrets: blueprint.requiredServerSecrets,
       enableFlagName: blueprint.enableFlagName,
       usingDemoFallback: true,
-      reason: `Optional integration is disabled. Missing server secrets: ${missing.join(', ')}. ${blueprint.demoFallbackNote}`,
+      reason: `Integration not configured. Missing server secrets: ${missing.join(', ')}. ${blueprint.demoFallbackNote}`,
       lastCheckedAt: input.checkedAt ?? null,
     };
   }
@@ -143,7 +143,7 @@ export function evaluateIntegrationStatus(
       enabled: false,
       configured: true,
       state: 'configured_inactive',
-      badgeLabel: 'Configured — Disabled',
+      badgeLabel: 'Not Configured',
       requiredServerSecrets: blueprint.requiredServerSecrets,
       enableFlagName: blueprint.enableFlagName,
       usingDemoFallback: true,
@@ -160,7 +160,7 @@ export function evaluateIntegrationStatus(
     enabled: true,
     configured: true,
     state: 'connected',
-    badgeLabel: 'Connected',
+    badgeLabel: 'Real API Connected',
     requiredServerSecrets: blueprint.requiredServerSecrets,
     enableFlagName: blueprint.enableFlagName,
     usingDemoFallback: false,

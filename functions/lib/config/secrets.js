@@ -80,8 +80,8 @@ function getServerIntegrationStatuses(env = process.env) {
                 configured: false,
                 state: 'disabled_not_configured',
                 missingSecretNames,
-                badgeLabel: 'Disabled — Not Configured',
-                note: 'Optional integration. Storefront continues working with clearly labelled demo products.',
+                badgeLabel: 'Not Configured',
+                note: 'Integration not configured. Supply server credentials via Secret Manager to enable.',
             };
         }
         if (!explicitlyEnabled) {

@@ -44,7 +44,8 @@ export async function invokeCjBackend<TOutput>(params: {
     | 'cjCalculateFreightAdmin'
     | 'cjCalculateFreightTipAdmin'
     | 'cjImportProductAdmin'
-    | 'cjImageProxyAdmin';
+    | 'cjImageProxyAdmin'
+    | 'cjRunDiscoveryDiagnosticAdmin';
   functionData?: Record<string, unknown>;
   expressPath: string;
   expressMethod?: 'GET' | 'POST';

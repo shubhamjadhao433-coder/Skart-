@@ -19,14 +19,12 @@ export function AccountPage() {
     authReady,
     isFirebaseAdmin,
     currentUser,
-    catalogSource,
     registerWithEmail,
     loginWithEmail,
     sendPasswordReset,
     signInWithGoogle,
     signOutUser,
     updateProfileDetails,
-    seedDemoCatalog,
     orders,
     cancelOrderDraft,
     navigate,
@@ -59,10 +57,6 @@ export function AccountPage() {
   const [editCity, setEditCity] = useState('');
   const [editState, setEditState] = useState('');
   const [editPincode, setEditPincode] = useState('');
-
-  // Admin-only catalog bootstrap feedback
-  const [seedBusy, setSeedBusy] = useState(false);
-  const [seedFeedback, setSeedFeedback] = useState<{ ok: boolean; message: string } | null>(null);
 
   useEffect(() => {
     if (currentUser) {
@@ -161,14 +155,6 @@ export function AccountPage() {
       } else {
         setSaveError(res.error ?? 'Unable to update profile.');
       }
-    };
-
-    const handleSeedCatalog = async () => {
-      setSeedBusy(true);
-      setSeedFeedback(null);
-      const res = await seedDemoCatalog();
-      setSeedFeedback(res);
-      setSeedBusy(false);
     };
 
     return (
@@ -342,15 +328,14 @@ export function AccountPage() {
 
           <div className="space-y-6 lg:col-span-7">
             <section className="rounded-2xl border border-gray-200 bg-white p-6">
-              <h2 className="font-heading text-lg font-bold text-[#111827]">Saved Order Drafts</h2>
+              <h2 className="font-heading text-lg font-bold text-[#111827]">Order History</h2>
               <p className="mt-1 text-xs text-gray-500">
-                Draft requests remain pending server verification until live payment and supplier
-                integrations are enabled.
+                Track recent SKART order requests and verification status.
               </p>
               {userOrders.length === 0 ? (
                 <div className="mt-6 rounded-xl bg-[#F3F4F6] px-6 py-10 text-center">
                   <Package className="mx-auto h-8 w-8 text-gray-400" aria-hidden="true" />
-                  <p className="mt-2 text-sm text-gray-600">No saved order drafts for this account yet.</p>
+                  <p className="mt-2 text-sm text-gray-600">No orders placed for this account yet.</p>
                   <button
                     type="button"
                     onClick={() => navigate('/products')}
@@ -407,16 +392,11 @@ export function AccountPage() {
                 <div className="flex items-center gap-2">
                   <Database className="h-4 w-4 text-[#7C3AED]" aria-hidden="true" />
                   <h2 className="font-heading text-base font-bold text-[#111827]">
-                    Catalog Bootstrap (Admin Only)
+                    Store Administration
                   </h2>
                 </div>
                 <p className="mt-1 text-xs leading-relaxed text-gray-600">
-                  Current catalog source:{' '}
-                  <span className="font-semibold text-[#111827]">
-                    {catalogSource === 'firestore' ? 'Cloud Firestore (demo flagged)' : 'Local demo fallback'}
-                  </span>
-                  . Seed the 7 demo categories, 21 demo products, disabled supplier records, shipping
-                  methods, PIN rules, and COD policy into Firestore.
+                  Manage live Firestore catalogue products, category mappings, customer orders, and supplier operations.
                 </p>
                 <div className="mt-4 flex flex-wrap gap-2.5">
                   <button
@@ -426,27 +406,7 @@ export function AccountPage() {
                   >
                     Open Admin Dashboard
                   </button>
-                  <button
-                    type="button"
-                    disabled={seedBusy}
-                    onClick={() => void handleSeedCatalog()}
-                    className="rounded-lg bg-[#111827] px-4 py-2 text-xs font-semibold text-white hover:bg-[#7C3AED] disabled:opacity-60"
-                  >
-                    {seedBusy ? 'Seeding Firestore…' : 'Seed Demo Catalog to Firestore'}
-                  </button>
                 </div>
-                {seedFeedback && (
-                  <p
-                    role="status"
-                    className={`mt-3 rounded-lg px-3 py-2 text-xs ${
-                      seedFeedback.ok
-                        ? 'bg-emerald-50 text-emerald-800'
-                        : 'bg-red-50 text-red-700'
-                    }`}
-                  >
-                    {seedFeedback.message}
-                  </p>
-                )}
               </section>
             )}
           </div>

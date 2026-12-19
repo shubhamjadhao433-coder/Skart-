@@ -279,7 +279,7 @@ export function AdminCod({
         </h2>
         {shippingMethods.length === 0 ? (
           <p className="mt-2 text-xs text-gray-500">
-            No shipping methods stored in Firestore yet. Seed demo catalog from Overview to populate default lanes.
+            No shipping methods stored in Firestore yet. Configure shipping lanes in your Firestore shippingMethods collection.
           </p>
         ) : (
           <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-3">

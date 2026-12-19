@@ -16,10 +16,16 @@ import {
   X,
 } from 'lucide-react';
 import { useStore } from '../../context/StoreContext';
+import { auth } from '../../lib/firebase';
 import {
   fetchAdminDashboardData,
   type AdminDashboardSnapshot,
 } from '../../services/adminService';
+import { invokeCjBackend } from '../../services/cjApiTransport';
+import {
+  formatAdminHeaderApiBadge,
+  type CjLiveDiagnosticsSnapshot,
+} from '../../services/suppliers/cjDiagnostics';
 import type { AdminSection } from '../../types/admin';
 import { DEFAULT_CATEGORIES_SEED, DEFAULT_STOREFRONT_SETTINGS } from '../../utils/adminMetrics';
 import { DEFAULT_ADMIN_COD_SETTINGS } from '../../data/shippingAndCod';
@@ -76,22 +82,27 @@ export function AdminPage() {
     firebaseUser,
     authReady,
     isFirebaseAdmin,
+    pathname,
     signInWithGoogle,
     loginWithEmail,
     signOutUser,
-    seedDemoCatalog,
     refreshCatalog,
     showToast,
     navigate,
   } = useStore();
 
-  const [section, setSection] = useState<AdminSection>('overview');
+  const [section, setSection] = useState<AdminSection>(() => {
+    const clean = pathname.replace(/\/+$/, '');
+    const sub = clean.startsWith('/admin/') ? clean.slice('/admin/'.length) : '';
+    const match = NAV_ITEMS.find((i) => i.id === sub);
+    return match ? match.id : 'overview';
+  });
   const [sidebarOpen, setSidebarOpen] = useState(false);
 
   const [data, setData] = useState<AdminDashboardSnapshot>(EMPTY_SNAPSHOT);
   const [loadingData, setLoadingData] = useState(false);
   const [loadError, setLoadError] = useState('');
-  const [seeding, setSeeding] = useState(false);
+  const [cjDiagnostics, setCjDiagnostics] = useState<CjLiveDiagnosticsSnapshot | null>(null);
 
   // Admin Login Form
   const [email, setEmail] = useState('');
@@ -99,39 +110,54 @@ export function AdminPage() {
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState('');
 
+  const loadCjDiagnostics = useCallback(async () => {
+    if (!firebaseUser || !isFirebaseAdmin) return;
+    try {
+      const idToken = await auth.currentUser?.getIdToken();
+      if (!idToken) return;
+      const diag = await invokeCjBackend<CjLiveDiagnosticsSnapshot>({
+        functionName: 'cjGetStatusAdmin',
+        expressPath: '/api/cj/status',
+        expressMethod: 'GET',
+        idToken,
+      });
+      if (diag && typeof diag.liveProductApisStatusLabel === 'string') {
+        setCjDiagnostics(diag);
+      }
+    } catch {
+      // Non-fatal: keep existing state or show checking/unavailable without crashing admin shell
+    }
+  }, [firebaseUser, isFirebaseAdmin]);
+
   const loadData = useCallback(async () => {
     if (!firebaseUser || !isFirebaseAdmin) return;
     setLoadingData(true);
     setLoadError('');
     try {
-      const snapshot = await fetchAdminDashboardData();
+      const [snapshot] = await Promise.all([
+        fetchAdminDashboardData(),
+        loadCjDiagnostics(),
+      ]);
       setData(snapshot);
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Unable to load admin data from Firestore.');
     } finally {
       setLoadingData(false);
     }
-  }, [firebaseUser, isFirebaseAdmin]);
+  }, [firebaseUser, isFirebaseAdmin, loadCjDiagnostics]);
 
   useEffect(() => {
     if (firebaseUser && isFirebaseAdmin) {
       void loadData();
     } else {
       setData(EMPTY_SNAPSHOT);
+      setCjDiagnostics(null);
     }
   }, [firebaseUser, isFirebaseAdmin, loadData]);
 
   const handleChanged = useCallback(async () => {
     await Promise.all([loadData(), refreshCatalog()]);
   }, [loadData, refreshCatalog]);
-
-  const handleSeedCatalog = async () => {
-    setSeeding(true);
-    const res = await seedDemoCatalog();
-    showToast(res.message, res.ok ? 'success' : 'error');
-    if (res.ok) await loadData();
-    setSeeding(false);
-  };
 
   const handleEmailSignIn = async (e: FormEvent) => {
     e.preventDefault();
@@ -407,8 +433,20 @@ export function AdminPage() {
               {activeNav.label}
             </span>
           </div>
-          <span className="text-xs font-medium text-gray-500">
-            Verified Admin Session · Live APIs Disabled
+          <span
+            data-testid="admin-header-api-status"
+            className={`text-xs font-semibold ${
+              (() => {
+                const badge = formatAdminHeaderApiBadge(cjDiagnostics);
+                return badge.tone === 'ready'
+                  ? 'text-emerald-700'
+                  : badge.tone === 'error'
+                    ? 'text-red-700'
+                    : 'text-amber-700';
+              })()
+            }`}
+          >
+            {formatAdminHeaderApiBadge(cjDiagnostics).text}
           </span>
         </header>
 
@@ -430,9 +468,8 @@ export function AdminPage() {
               {section === 'overview' && (
                 <AdminOverview
                   data={data}
+                  cjDiagnostics={cjDiagnostics}
                   onRefresh={() => void loadData()}
-                  onSeedCatalog={handleSeedCatalog}
-                  seeding={seeding}
                   onNavigateSection={setSection}
                 />
               )}
@@ -465,6 +502,8 @@ export function AdminPage() {
                   supplierOrders={data.supplierOrders}
                   apiLogs={data.apiLogs}
                   cjSyncMeta={data.cjSyncMeta}
+                  cjDiagnostics={cjDiagnostics}
+                  onDiagnosticsUpdated={setCjDiagnostics}
                   supplierCategories={data.supplierCategories}
                   supplierShippingQuotes={data.supplierShippingQuotes}
                   skartCategories={data.categories}

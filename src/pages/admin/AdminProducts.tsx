@@ -1,25 +1,37 @@
-import { FormEvent, useMemo, useState } from 'react';
+import { FormEvent, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   Archive,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Eye,
   EyeOff,
   FileEdit,
   ImagePlus,
   Pencil,
   Plus,
+  Rocket,
   Search,
   Trash2,
   Upload,
   X,
 } from 'lucide-react';
 import {
+  bulkPublishAdminProducts,
   deleteAdminProduct,
   saveAdminProduct,
   toggleAdminProductActive,
   updateProductPublicationStatus,
   updateProductVariantAdmin,
+  type BulkPublishExecutionResult,
 } from '../../services/adminService';
+import {
+  computeLandedPricingBreakdown,
+  formatInrWithDecimals,
+  formatUsd,
+  isValidExchangeRate,
+} from '../../services/currencyConversionService';
 import { uploadCatalogImage, validateImageFileForUpload } from '../../services/storageService';
 import {
   evaluateProductPublishReadiness,
@@ -34,12 +46,28 @@ import type {
   AdminSupplierRecord,
 } from '../../types/admin';
 import {
-  computeMarginMetrics,
   DEFAULT_CATEGORIES_SEED,
   isSafeHttpUrl,
   slugifyText,
 } from '../../utils/adminMetrics';
+import {
+  evaluateProductForBulkPublish,
+  getEffectiveProductPublicationStatus,
+  planBulkPublish,
+  type BulkPublishPlan,
+  type BulkPublishScope,
+  type ProductPublishEvaluation,
+} from '../../utils/bulkProductPublishing';
 import { formatInr, getDiscountPercentage } from '../../utils/commerce';
+import {
+  calculateRuleBasedPrice,
+  calculateVariantPricingBreakdown,
+  isProductManualPriceLocked,
+  loadAdminPricingRules,
+  resolveEffectiveCategoryRule,
+  subscribeAdminPricingRules,
+  type AdminPricingRulesState,
+} from '../../utils/pricingRules';
 import { AdminConfirmDialog } from './AdminConfirmDialog';
 
 interface AdminProductsProps {
@@ -70,7 +98,6 @@ interface ProductFormState {
   supplierRefLabel: string;
   codEligibleByProduct: boolean;
   supplierSupportsCod: boolean;
-  isDemoData: boolean;
   isActive: boolean;
   publicationStatus: ProductPublicationStatus;
 }
@@ -94,17 +121,9 @@ function createEmptyForm(defaultCategory: string, defaultSupplier: string): Prod
     supplierRefLabel: 'SKART Partner Hub',
     codEligibleByProduct: false,
     supplierSupportsCod: false,
-    isDemoData: false,
     isActive: true,
     publicationStatus: 'PUBLISHED',
   };
-}
-
-function getEffectivePublicationStatus(p: AdminProductRecord): ProductPublicationStatus {
-  if (p.publicationStatus === 'DRAFT' || p.publicationStatus === 'ARCHIVED' || p.publicationStatus === 'PUBLISHED') {
-    return p.publicationStatus;
-  }
-  return p.isActive ? 'PUBLISHED' : 'DRAFT';
 }
 
 export function AdminProducts({
@@ -123,6 +142,23 @@ export function AdminProducts({
   const [variantBusyId, setVariantBusyId] = useState<string | null>(null);
   const [pubBusyId, setPubBusyId] = useState<string | null>(null);
 
+  // Bulk Product Publishing state
+  const [selectedProductIds, setSelectedProductIds] = useState<Set<string>>(() => new Set());
+  const [bulkCategoryId, setBulkCategoryId] = useState<string>(
+    () => categories[0]?.categoryId ?? DEFAULT_CATEGORIES_SEED[0].categoryId
+  );
+  const [showBlockedBreakdown, setShowBlockedBreakdown] = useState(false);
+  const [confirmBulkPlan, setConfirmBulkPlan] = useState<BulkPublishPlan | null>(null);
+  const [bulkPublishing, setBulkPublishing] = useState(false);
+  const [bulkProgress, setBulkProgress] = useState<{ done: number; total: number } | null>(null);
+  const [lastBulkResult, setLastBulkResult] = useState<{
+    result: BulkPublishExecutionResult;
+    blocked: ProductPublishEvaluation[];
+    scopeLabel: string;
+  } | null>(null);
+  const bulkPublishLockRef = useRef(false);
+  const selectAllCheckboxRef = useRef<HTMLInputElement | null>(null);
+
   const [modalOpen, setModalOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [form, setForm] = useState<ProductFormState>(() =>
@@ -136,21 +172,38 @@ export function AdminProducts({
   const [uploading, setUploading] = useState(false);
   const [newImageUrl, setNewImageUrl] = useState('');
   const [newColorName, setNewColorName] = useState('');
+  const [pricingRules, setPricingRules] = useState<AdminPricingRulesState>(() =>
+    loadAdminPricingRules()
+  );
+
+  useEffect(() => {
+    return subscribeAdminPricingRules(setPricingRules);
+  }, []);
+
+  const fxRateValid = isValidExchangeRate(pricingRules.usdToInrRate);
   const [newColorHex, setNewColorHex] = useState('#7C3AED');
 
   const [deleteTarget, setDeleteTarget] = useState<AdminProductRecord | null>(null);
   const [deleting, setDeleting] = useState(false);
 
-  const categoryOptions =
-    categories.length > 0
-      ? categories
-      : DEFAULT_CATEGORIES_SEED.map((c) => ({
-          ...c,
-          image: '',
-          artworkKey: '',
-          isActive: true,
-          updatedAtIso: '',
-        }));
+  const categoryOptions = useMemo(
+    () =>
+      categories.length > 0
+        ? categories
+        : DEFAULT_CATEGORIES_SEED.map((c) => ({
+            ...c,
+            image: '',
+            artworkKey: '',
+            isActive: true,
+            updatedAtIso: '',
+          })),
+    [categories]
+  );
+
+  const validCategoryIds = useMemo(() => {
+    const activeIds = categoryOptions.filter((c) => c.isActive !== false).map((c) => c.categoryId);
+    return new Set(activeIds);
+  }, [categoryOptions]);
 
   const variantsByProductId = useMemo(() => {
     const map = new Map<string, AdminProductVariantRecord[]>();
@@ -170,6 +223,80 @@ export function AdminProducts({
     }
     return map;
   }, [supplierProducts]);
+
+  const effectiveBulkCategoryId =
+    catFilter !== 'all'
+      ? catFilter
+      : categoryOptions.some((c) => c.categoryId === bulkCategoryId)
+        ? bulkCategoryId
+        : (categoryOptions[0]?.categoryId ?? '');
+
+  const evalByProductId = useMemo(() => {
+    const map = new Map<string, ProductPublishEvaluation>();
+    const supplierLookupProvided = supplierProductBySkartId.size > 0;
+    for (const p of products) {
+      map.set(
+        p.productId,
+        evaluateProductForBulkPublish(p, variantsByProductId.get(p.productId) ?? [], {
+          validCategoryIds,
+          supplierProduct: supplierProductBySkartId.get(p.productId) ?? null,
+          supplierLookupProvided,
+        })
+      );
+    }
+    return map;
+  }, [products, variantsByProductId, supplierProductBySkartId, validCategoryIds]);
+
+  const overallPublishPlan = useMemo(
+    () =>
+      planBulkPublish({
+        products,
+        variantsByProductId,
+        supplierProductBySkartId,
+        validCategoryIds,
+        scope: 'all_eligible',
+      }),
+    [products, variantsByProductId, supplierProductBySkartId, validCategoryIds]
+  );
+
+  const selectedPublishPlan = useMemo(
+    () =>
+      planBulkPublish({
+        products,
+        variantsByProductId,
+        supplierProductBySkartId,
+        validCategoryIds,
+        scope: 'selected',
+        selectedIds: selectedProductIds,
+      }),
+    [products, variantsByProductId, supplierProductBySkartId, validCategoryIds, selectedProductIds]
+  );
+
+  const categoryPublishPlan = useMemo(
+    () =>
+      planBulkPublish({
+        products,
+        variantsByProductId,
+        supplierProductBySkartId,
+        validCategoryIds,
+        scope: 'category_eligible',
+        categoryId: effectiveBulkCategoryId,
+      }),
+    [products, variantsByProductId, supplierProductBySkartId, validCategoryIds, effectiveBulkCategoryId]
+  );
+
+  // Clean up stale selections if products are deleted
+  useEffect(() => {
+    setSelectedProductIds((prev) => {
+      if (prev.size === 0) return prev;
+      const existing = new Set(products.map((p) => p.productId));
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (existing.has(id)) next.add(id);
+      }
+      return next.size === prev.size ? prev : next;
+    });
+  }, [products]);
 
   const editingProduct = useMemo(
     () => (editingId ? products.find((p) => p.productId === editingId) ?? null : null),
@@ -192,13 +319,177 @@ export function AdminProducts({
       if (catFilter !== 'all' && p.categoryId !== catFilter) return false;
       if (statusFilter === 'active' && !p.isActive) return false;
       if (statusFilter === 'hidden' && p.isActive) return false;
-      if (pubFilter !== 'all' && getEffectivePublicationStatus(p) !== pubFilter) return false;
+      if (pubFilter !== 'all' && getEffectiveProductPublicationStatus(p) !== pubFilter) return false;
       if (!q) return true;
       return `${p.name} ${p.brand} ${p.productId} ${p.categoryId} ${p.supplierProductId ?? ''} ${p.supplierSKU ?? ''}`
         .toLowerCase()
         .includes(q);
     });
   }, [products, search, catFilter, statusFilter, pubFilter]);
+
+  const allFilteredSelected =
+    filtered.length > 0 && filtered.every((p) => selectedProductIds.has(p.productId));
+  const someFilteredSelected =
+    filtered.some((p) => selectedProductIds.has(p.productId)) && !allFilteredSelected;
+
+  useEffect(() => {
+    if (selectAllCheckboxRef.current) {
+      selectAllCheckboxRef.current.indeterminate = someFilteredSelected;
+    }
+  }, [someFilteredSelected]);
+
+  const handleToggleSelectAllFiltered = () => {
+    setSelectedProductIds((prev) => {
+      const next = new Set(prev);
+      if (allFilteredSelected) {
+        for (const p of filtered) next.delete(p.productId);
+      } else {
+        for (const p of filtered) next.add(p.productId);
+      }
+      return next;
+    });
+  };
+
+  const handleToggleRowSelection = (productId: string) => {
+    setSelectedProductIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(productId)) {
+        next.delete(productId);
+      } else {
+        next.add(productId);
+      }
+      return next;
+    });
+  };
+
+  const handleSelectAllEligible = () => {
+    const next = new Set<string>();
+    for (const item of overallPublishPlan.eligibleToPublish) {
+      next.add(item.productId);
+    }
+    setSelectedProductIds(next);
+  };
+
+  const handleOpenBulkConfirm = (scope: BulkPublishScope) => {
+    if (bulkPublishLockRef.current || bulkPublishing) return;
+    const plan =
+      scope === 'all_eligible'
+        ? overallPublishPlan
+        : scope === 'selected'
+          ? selectedPublishPlan
+          : categoryPublishPlan;
+
+    if (scope === 'selected' && selectedProductIds.size === 0) {
+      onNotify('Select at least one product before publishing selected items.', 'info');
+      return;
+    }
+
+    if (plan.eligibleToPublish.length === 0) {
+      if (plan.blocked.length > 0) {
+        setShowBlockedBreakdown(true);
+        setLastBulkResult({
+          result: {
+            requestedCount: 0,
+            publishedIds: [],
+            failed: [],
+            batchCount: 0,
+            unauthorized: false,
+          },
+          blocked: plan.blocked,
+          scopeLabel:
+            scope === 'selected'
+              ? 'Selected Products'
+              : scope === 'category_eligible'
+                ? `Category (${categoryOptions.find((c) => c.categoryId === effectiveBulkCategoryId)?.name ?? effectiveBulkCategoryId})`
+                : 'All Saved Products',
+        });
+        onNotify(
+          `0 eligible products to publish. ${plan.blocked.length} product(s) are blocked — review reasons below.`,
+          'error'
+        );
+      } else {
+        onNotify('All scoped products are already published or no unpublished drafts exist.', 'info');
+      }
+      return;
+    }
+
+    setConfirmBulkPlan(plan);
+  };
+
+  const handleConfirmBulkPublish = async () => {
+    if (!confirmBulkPlan || bulkPublishLockRef.current || bulkPublishing) return;
+    if (confirmBulkPlan.eligibleToPublish.length === 0) {
+      setConfirmBulkPlan(null);
+      return;
+    }
+
+    bulkPublishLockRef.current = true;
+    setBulkPublishing(true);
+    setBulkProgress({ done: 0, total: confirmBulkPlan.eligibleToPublish.length });
+
+    const scopeLabel =
+      confirmBulkPlan.scope === 'selected'
+        ? 'Selected Products'
+        : confirmBulkPlan.scope === 'category_eligible'
+          ? `Category: ${categoryOptions.find((c) => c.categoryId === confirmBulkPlan.targetCategoryId)?.name ?? confirmBulkPlan.targetCategoryId ?? ''}`
+          : 'All Eligible Products';
+
+    try {
+      const execResult = await bulkPublishAdminProducts(
+        confirmBulkPlan.eligibleToPublish.map((p) => ({
+          productId: p.productId,
+          name: p.name,
+        })),
+        {
+          onProgress: (done, total) => setBulkProgress({ done, total }),
+        }
+      );
+
+      setLastBulkResult({
+        result: execResult,
+        blocked: confirmBulkPlan.blocked,
+        scopeLabel,
+      });
+
+      if (confirmBulkPlan.blocked.length > 0) {
+        setShowBlockedBreakdown(true);
+      }
+
+      if (execResult.publishedIds.length > 0) {
+        setSelectedProductIds((prev) => {
+          const next = new Set(prev);
+          for (const id of execResult.publishedIds) next.delete(id);
+          return next;
+        });
+        await onChanged();
+      }
+
+      if (execResult.unauthorized) {
+        onNotify(
+          `Unauthorized: ${execResult.abortedReason || 'Administrator permission denied.'}`,
+          'error'
+        );
+      } else if (execResult.failed.length > 0) {
+        onNotify(
+          `Published ${execResult.publishedIds.length} product(s); ${execResult.failed.length} failed and ${confirmBulkPlan.blocked.length} blocked.`,
+          'error'
+        );
+      } else {
+        onNotify(
+          `Published ${execResult.publishedIds.length} product(s) to the SKART storefront${confirmBulkPlan.blocked.length > 0 ? ` (${confirmBulkPlan.blocked.length} blocked product(s) excluded)` : ''}.`,
+          'success'
+        );
+      }
+      setConfirmBulkPlan(null);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Bulk publishing failed.';
+      onNotify(msg, 'error');
+    } finally {
+      bulkPublishLockRef.current = false;
+      setBulkPublishing(false);
+      setBulkProgress(null);
+    }
+  };
 
   const openCreate = () => {
     setEditingId(null);
@@ -233,9 +524,8 @@ export function AdminProducts({
       supplierRefLabel: p.supplierRefLabel,
       codEligibleByProduct: p.codEligibleByProduct,
       supplierSupportsCod: p.supplierSupportsCod,
-      isDemoData: p.isDemoData,
       isActive: p.isActive,
-      publicationStatus: getEffectivePublicationStatus(p),
+      publicationStatus: getEffectiveProductPublicationStatus(p),
     });
     setFormError('');
     setNewImageUrl('');
@@ -394,7 +684,7 @@ export function AdminProducts({
           estimatedDaysMax: editingProduct?.estimatedDaysMax ?? 6,
           shippingChargeInr: editingProduct?.shippingChargeInr ?? (sell >= 999 ? 0 : 79),
           freeDeliveryEligible: editingProduct?.freeDeliveryEligible ?? (sell >= 999),
-          isDemoData: form.isDemoData,
+          isDemoData: false,
           isActive: effectiveIsActive,
           publicationStatus: form.publicationStatus,
           rating: editingProduct?.rating ?? 0,
@@ -416,21 +706,15 @@ export function AdminProducts({
     p: AdminProductRecord,
     target: ProductPublicationStatus
   ) => {
-    const linkedVariants = variantsByProductId.get(p.productId) ?? [];
     if (target === 'PUBLISHED') {
-      const readiness = evaluateProductPublishReadiness(
-        {
-          name: p.name,
-          categoryId: p.categoryId,
-          sellingPrice: p.sellingPrice,
-          compareAtPrice: p.compareAtPrice,
-          images: p.images,
-          supplierProductId: p.supplierProductId,
-        },
-        linkedVariants
-      );
-      if (!readiness.ready) {
-        onNotify(`Cannot publish "${p.name}": ${readiness.blockers[0]}`, 'error');
+      const evaluation = evalByProductId.get(p.productId) ??
+        evaluateProductForBulkPublish(p, variantsByProductId.get(p.productId) ?? [], {
+          validCategoryIds,
+          supplierProduct: supplierProductBySkartId.get(p.productId) ?? null,
+          supplierLookupProvided: supplierProductBySkartId.size > 0,
+        });
+      if (evaluation.blockers.length > 0) {
+        onNotify(`Cannot publish "${p.name}": ${evaluation.blockers[0]}`, 'error');
         return;
       }
     }
@@ -477,7 +761,7 @@ export function AdminProducts({
   };
 
   const handleToggleActive = async (p: AdminProductRecord) => {
-    const pub = getEffectivePublicationStatus(p);
+    const pub = getEffectiveProductPublicationStatus(p);
     if (!p.isActive && pub !== 'PUBLISHED') {
       await handleSetPublicationStatus(p, 'PUBLISHED');
       return;
@@ -506,24 +790,324 @@ export function AdminProducts({
     }
   };
 
+  const [removingLegacyDemo, setRemovingLegacyDemo] = useState(false);
+
+  const legacySeededDemoProducts = useMemo(
+    () =>
+      products.filter(
+        (p) =>
+          p.isDemoData === true &&
+          !p.supplierProductId &&
+          !supplierProductBySkartId.has(p.productId)
+      ),
+    [products, supplierProductBySkartId]
+  );
+
+  const handleRemoveVerifiedDemoProducts = async () => {
+    if (legacySeededDemoProducts.length === 0) return;
+    setRemovingLegacyDemo(true);
+    let removed = 0;
+    try {
+      for (const item of legacySeededDemoProducts) {
+        await deleteAdminProduct(item.productId);
+        removed += 1;
+      }
+      await onChanged();
+      onNotify(`Removed ${removed} verified legacy seeded demo product(s) from Firestore`, 'success');
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : 'Unable to complete legacy demo cleanup.',
+        'error'
+      );
+    } finally {
+      setRemovingLegacyDemo(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
+      {legacySeededDemoProducts.length > 0 && (
+        <div className="rounded-2xl border border-amber-200 bg-amber-50 p-4 text-xs text-amber-950">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <p className="font-semibold">
+                {legacySeededDemoProducts.length} legacy seeded demo product record(s) found in Firestore
+              </p>
+              <p className="mt-0.5 text-amber-900">
+                These records have <code className="font-mono">isDemoData: true</code> and no supplier link. Genuine products, supplier imports, orders, and category mappings are preserved. IDs:{' '}
+                <span className="font-mono">
+                  {legacySeededDemoProducts.slice(0, 6).map((p) => p.productId).join(', ')}
+                  {legacySeededDemoProducts.length > 6 ? ` (+${legacySeededDemoProducts.length - 6} more)` : ''}
+                </span>
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={removingLegacyDemo}
+              onClick={() => void handleRemoveVerifiedDemoProducts()}
+              className="rounded-lg bg-amber-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-amber-950 disabled:opacity-60"
+            >
+              {removingLegacyDemo ? 'Removing…' : 'Delete Verified Demo Records'}
+            </button>
+          </div>
+        </div>
+      )}
+
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="font-heading text-2xl font-bold text-[#111827]">Product Management</h1>
           <p className="mt-1 text-sm text-gray-600">
-            Create, edit, hide, or delete products, variants, and multiple Storage images.
+            Create, edit, bulk-publish, hide, or delete products, variants, and Storage images.
           </p>
         </div>
-        <button
-          type="button"
-          onClick={openCreate}
-          className="inline-flex items-center gap-2 rounded-lg bg-[#7C3AED] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#6D28D9]"
-        >
-          <Plus className="h-4 w-4" aria-hidden="true" />
-          <span>Add Product</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2.5">
+          <button
+            type="button"
+            disabled={bulkPublishing || overallPublishPlan.summary.eligibleCount === 0}
+            onClick={() => handleOpenBulkConfirm('all_eligible')}
+            data-testid="publish-all-eligible-btn"
+            className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <Rocket className="h-4 w-4" aria-hidden="true" />
+            <span>
+              Publish All Eligible Products ({overallPublishPlan.summary.eligibleCount})
+            </span>
+          </button>
+          <button
+            type="button"
+            onClick={openCreate}
+            className="inline-flex items-center gap-2 rounded-lg bg-[#7C3AED] px-4 py-2.5 text-sm font-semibold text-white hover:bg-[#6D28D9]"
+          >
+            <Plus className="h-4 w-4" aria-hidden="true" />
+            <span>Add Product</span>
+          </button>
+        </div>
       </div>
+
+      {/* Bulk Publishing Toolbar & Readiness Summary */}
+      <section
+        aria-label="Bulk Product Publishing"
+        className="rounded-2xl border border-gray-200 bg-white p-4 space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            <span className="rounded-md bg-gray-100 px-2.5 py-1 font-semibold text-[#111827]">
+              Total: {products.length}
+            </span>
+            <span
+              data-testid="bulk-selected-count"
+              className="rounded-md bg-[#F5F3FF] px-2.5 py-1 font-semibold text-[#7C3AED]"
+            >
+              Selected: {selectedProductIds.size}
+            </span>
+            <span
+              data-testid="bulk-eligible-count"
+              className="rounded-md bg-emerald-50 px-2.5 py-1 font-semibold text-emerald-700"
+            >
+              Eligible to Publish: {overallPublishPlan.summary.eligibleCount}
+            </span>
+            <span
+              data-testid="bulk-blocked-count"
+              className="rounded-md bg-amber-50 px-2.5 py-1 font-semibold text-amber-800"
+            >
+              Blocked: {overallPublishPlan.summary.blockedCount}
+            </span>
+            <span className="rounded-md bg-slate-100 px-2.5 py-1 font-semibold text-slate-700">
+              Already Published: {overallPublishPlan.summary.alreadyPublishedCount}
+            </span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={bulkPublishing || overallPublishPlan.summary.eligibleCount === 0}
+              onClick={handleSelectAllEligible}
+              className="rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-xs font-semibold text-[#111827] hover:bg-gray-50 disabled:opacity-50"
+            >
+              Select All Eligible
+            </button>
+            {selectedProductIds.size > 0 && (
+              <button
+                type="button"
+                disabled={bulkPublishing}
+                onClick={() => setSelectedProductIds(new Set())}
+                className="rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-xs font-semibold text-gray-600 hover:bg-gray-50"
+              >
+                Clear ({selectedProductIds.size})
+              </button>
+            )}
+            {overallPublishPlan.summary.blockedCount > 0 && (
+              <button
+                type="button"
+                onClick={() => setShowBlockedBreakdown((prev) => !prev)}
+                className="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-900 hover:bg-amber-100"
+              >
+                <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Blocked Reasons ({overallPublishPlan.summary.blockedCount})</span>
+                {showBlockedBreakdown ? (
+                  <ChevronUp className="h-3.5 w-3.5" aria-hidden="true" />
+                ) : (
+                  <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5 border-t border-gray-100 pt-3">
+          <button
+            type="button"
+            disabled={bulkPublishing || selectedProductIds.size === 0}
+            onClick={() => handleOpenBulkConfirm('selected')}
+            data-testid="publish-selected-btn"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-[#7C3AED] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#6D28D9] disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>
+              Publish Selected ({selectedPublishPlan.summary.eligibleCount} eligible
+              {selectedPublishPlan.summary.blockedCount > 0
+                ? `, ${selectedPublishPlan.summary.blockedCount} blocked`
+                : ''}
+              )
+            </span>
+          </button>
+
+          <div className="flex flex-wrap items-center gap-2 rounded-lg border border-gray-200 bg-[#F9FAFB] p-1.5">
+            <label htmlFor="bulk-category-select" className="pl-1.5 text-xs font-semibold text-gray-600">
+              Category:
+            </label>
+            <select
+              id="bulk-category-select"
+              value={effectiveBulkCategoryId}
+              disabled={bulkPublishing}
+              onChange={(e) => {
+                setBulkCategoryId(e.target.value);
+                if (catFilter !== 'all') setCatFilter(e.target.value);
+              }}
+              className="rounded-md border border-gray-300 bg-white px-2.5 py-1 text-xs font-medium text-[#111827]"
+            >
+              {categoryOptions.map((c) => (
+                <option key={c.categoryId} value={c.categoryId}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              disabled={bulkPublishing || !effectiveBulkCategoryId}
+              onClick={() => handleOpenBulkConfirm('category_eligible')}
+              data-testid="publish-category-btn"
+              className="inline-flex items-center gap-1.5 rounded-md bg-[#111827] px-3 py-1.5 text-xs font-semibold text-white hover:bg-gray-800 disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              <span>
+                Publish Eligible in Category ({categoryPublishPlan.summary.eligibleCount})
+              </span>
+            </button>
+          </div>
+
+          {bulkProgress && (
+            <span className="ml-auto text-xs font-semibold text-[#7C3AED]">
+              Publishing {bulkProgress.done} / {bulkProgress.total}…
+            </span>
+          )}
+        </div>
+
+        {/* Post-Publish Result Summary */}
+        {lastBulkResult && (
+          <div
+            role="status"
+            className={`rounded-xl border p-3.5 text-xs ${
+              lastBulkResult.result.unauthorized || lastBulkResult.result.failed.length > 0
+                ? 'border-red-200 bg-red-50 text-red-900'
+                : 'border-emerald-200 bg-emerald-50 text-emerald-950'
+            }`}
+          >
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="space-y-1">
+                <p className="font-semibold">
+                  Bulk Publish Summary ({lastBulkResult.scopeLabel}):{' '}
+                  {lastBulkResult.result.publishedIds.length} published in{' '}
+                  {lastBulkResult.result.batchCount} batch(es)
+                  {lastBulkResult.blocked.length > 0
+                    ? ` · ${lastBulkResult.blocked.length} blocked`
+                    : ''}
+                  {lastBulkResult.result.failed.length > 0
+                    ? ` · ${lastBulkResult.result.failed.length} failed`
+                    : ''}
+                </p>
+                {lastBulkResult.result.abortedReason && (
+                  <p className="font-medium text-red-800">
+                    Authorization Error: {lastBulkResult.result.abortedReason}
+                  </p>
+                )}
+                {lastBulkResult.result.failed.length > 0 && (
+                  <ul className="mt-1 list-disc space-y-0.5 pl-4 text-red-800">
+                    {lastBulkResult.result.failed.map((f) => (
+                      <li key={f.productId}>
+                        <span className="font-semibold">{f.name}:</span> {f.error}
+                      </li>
+                    ))}
+                  </ul>
+                )}
+                {lastBulkResult.result.publishedIds.length > 0 && (
+                  <p className="pt-0.5">
+                    Published items are live on the storefront (
+                    <a
+                      href="/products"
+                      className="font-semibold underline hover:text-emerald-800"
+                    >
+                      View Storefront Catalogue
+                    </a>
+                    ).
+                  </p>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => setLastBulkResult(null)}
+                aria-label="Dismiss publish summary"
+                className="rounded p-1 hover:bg-black/5"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* Blocked Products Reasons Breakdown (Never Silently Skipped) */}
+        {showBlockedBreakdown && overallPublishPlan.blocked.length > 0 && (
+          <div className="rounded-xl border border-amber-200 bg-amber-50/70 p-3.5 text-xs text-amber-950">
+            <div className="flex items-center justify-between gap-2">
+              <p className="font-semibold">
+                Blocked Products ({overallPublishPlan.blocked.length}) — Not Eligible for Publishing
+              </p>
+              <button
+                type="button"
+                onClick={() => setShowBlockedBreakdown(false)}
+                className="text-[11px] font-semibold underline"
+              >
+                Hide
+              </button>
+            </div>
+            <ul className="mt-2 max-h-48 space-y-1.5 overflow-y-auto pr-1">
+              {overallPublishPlan.blocked.map((b) => (
+                <li
+                  key={b.productId}
+                  className="rounded-lg border border-amber-200/80 bg-white px-3 py-2"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-semibold text-[#111827]">{b.name}</span>
+                    <span className="font-mono text-[11px] text-gray-500">
+                      {b.categoryId || 'no-category'} · {b.publicationStatus}
+                    </span>
+                  </div>
+                  <p className="mt-0.5 text-amber-900">{b.blockers.join(' • ')}</p>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
+      </section>
 
       {/* Filters */}
       <div className="flex flex-wrap items-center gap-3 rounded-2xl border border-gray-200 bg-white p-4">
@@ -539,7 +1123,11 @@ export function AdminProducts({
         </div>
         <select
           value={catFilter}
-          onChange={(e) => setCatFilter(e.target.value)}
+          onChange={(e) => {
+            const next = e.target.value;
+            setCatFilter(next);
+            if (next !== 'all') setBulkCategoryId(next);
+          }}
           className="rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-[#111827]"
           aria-label="Filter by category"
         >
@@ -588,9 +1176,23 @@ export function AdminProducts({
           </div>
         ) : (
           <div className="overflow-x-auto">
-            <table className="w-full min-w-[780px] text-left text-sm">
+            <table className="w-full min-w-[840px] text-left text-sm">
               <thead className="border-b border-gray-200 bg-[#F9FAFB] text-xs font-semibold uppercase tracking-wide text-gray-500">
                 <tr>
+                  <th className="w-10 px-4 py-3">
+                    <label className="inline-flex cursor-pointer items-center gap-1.5">
+                      <input
+                        ref={selectAllCheckboxRef}
+                        type="checkbox"
+                        checked={allFilteredSelected}
+                        disabled={bulkPublishing || filtered.length === 0}
+                        onChange={handleToggleSelectAllFiltered}
+                        aria-label="Select All"
+                        data-testid="select-all-products"
+                        className="h-4 w-4 rounded border-gray-300 accent-[#7C3AED]"
+                      />
+                    </label>
+                  </th>
                   <th className="px-4 py-3">Product</th>
                   <th className="px-4 py-3">Category</th>
                   <th className="px-4 py-3">Selling / MRP</th>
@@ -603,12 +1205,27 @@ export function AdminProducts({
               <tbody className="divide-y divide-gray-100">
                 {filtered.map((p) => {
                   const thumb = p.images.find((m) => m.src)?.src;
-                  const pubStatus = getEffectivePublicationStatus(p);
+                  const pubStatus = getEffectiveProductPublicationStatus(p);
                   const linkedVariants = variantsByProductId.get(p.productId) ?? [];
                   const sp = supplierProductBySkartId.get(p.productId);
                   const pubBusy = pubBusyId === p.productId;
+                  const evalResult = evalByProductId.get(p.productId);
+                  const isChecked = selectedProductIds.has(p.productId);
                   return (
-                    <tr key={p.productId} className="hover:bg-[#F9FAFB]">
+                    <tr
+                      key={p.productId}
+                      className={isChecked ? 'bg-[#F5F3FF]/45' : 'hover:bg-[#F9FAFB]'}
+                    >
+                      <td className="px-4 py-3 align-middle">
+                        <input
+                          type="checkbox"
+                          checked={isChecked}
+                          disabled={bulkPublishing}
+                          onChange={() => handleToggleRowSelection(p.productId)}
+                          aria-label={`Select ${p.name}`}
+                          className="h-4 w-4 cursor-pointer rounded border-gray-300 accent-[#7C3AED]"
+                        />
+                      </td>
                       <td className="px-4 py-3">
                         <div className="flex items-center gap-3">
                           {thumb ? (
@@ -625,7 +1242,7 @@ export function AdminProducts({
                           <div className="min-w-0">
                             <p className="truncate font-semibold text-[#111827]">{p.name}</p>
                             <p className="truncate text-xs text-gray-500">
-                              {p.brand} · {p.isDemoData ? 'Demo flagged' : 'Catalog'} · {p.images.length} image(s)
+                              {p.brand} · {p.images.length} image(s)
                               {linkedVariants.length > 0 ? ` · ${linkedVariants.length} variant(s)` : ''}
                             </p>
                             {(p.supplierProductId || sp?.externalProductId) && (
@@ -651,6 +1268,43 @@ export function AdminProducts({
                         ) : (
                           <span className="text-xs font-semibold text-amber-700">Set Price (₹0)</span>
                         )}
+                        {sp && sp.supplierCost > 0 && (() => {
+                          const catRule = resolveEffectiveCategoryRule(pricingRules, p.categoryId).rule;
+                          const rowBd = computeLandedPricingBreakdown({
+                            supplierCost: sp.supplierCost,
+                            supplierCurrency: sp.wholesaleCurrency,
+                            usdToInrRate: fxRateValid ? pricingRules.usdToInrRate : null,
+                            fallbackShippingCostInr: catRule.shippingCostInr,
+                            otherCostsInr: catRule.otherCostsInr,
+                            sellingPriceInr: p.sellingPrice,
+                          });
+                          if (!rowBd.fxRateValid && sp.wholesaleCurrency === 'USD') {
+                            return (
+                              <p className="mt-0.5 text-[11px] font-medium text-red-600">
+                                {formatUsd(sp.supplierCost)} · FX rate required
+                              </p>
+                            );
+                          }
+                          return (
+                            <p className="mt-0.5 text-[11px] text-gray-500">
+                              {sp.wholesaleCurrency === 'USD' ? `${formatUsd(sp.supplierCost)} → ` : ''}
+                              Cost {formatInrWithDecimals(rowBd.convertedSupplierCostInr)} · Landed{' '}
+                              {formatInrWithDecimals(rowBd.totalLandedCostInr)}
+                              {rowBd.estimatedGrossProfitInr !== null && (
+                                <span
+                                  className={
+                                    rowBd.estimatedGrossProfitInr < 0
+                                      ? ' font-semibold text-red-600'
+                                      : ' font-semibold text-emerald-700'
+                                  }
+                                >
+                                  {' '}
+                                  · Profit {formatInrWithDecimals(rowBd.estimatedGrossProfitInr)}
+                                </span>
+                              )}
+                            </p>
+                          );
+                        })()}
                       </td>
                       <td className="tabular-nums px-4 py-3 text-xs font-semibold text-[#111827]">
                         {p.stockQuantity}
@@ -680,6 +1334,18 @@ export function AdminProducts({
                           <p className="text-[11px] text-gray-500">
                             {p.isActive && pubStatus === 'PUBLISHED' ? 'Visible in Store' : 'Hidden'}
                           </p>
+                          {evalResult && !evalResult.alreadyPublished && (
+                            <p
+                              title={evalResult.blockers.join(' • ')}
+                              className={`max-w-[180px] truncate text-[11px] font-medium ${
+                                evalResult.eligible ? 'text-emerald-700' : 'text-amber-700'
+                              }`}
+                            >
+                              {evalResult.eligible
+                                ? 'Ready to publish'
+                                : `Blocked: ${evalResult.blockers[0]}`}
+                            </p>
+                          )}
                         </div>
                       </td>
                       <td className="px-4 py-3">
@@ -687,7 +1353,7 @@ export function AdminProducts({
                           {pubStatus !== 'PUBLISHED' && (
                             <button
                               type="button"
-                              disabled={pubBusy}
+                              disabled={pubBusy || bulkPublishing}
                               onClick={() => void handleSetPublicationStatus(p, 'PUBLISHED')}
                               title="Publish product to storefront"
                               className="inline-flex items-center gap-1 rounded-lg bg-emerald-50 px-2 py-1 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-100 disabled:opacity-50"
@@ -699,7 +1365,7 @@ export function AdminProducts({
                           {pubStatus !== 'ARCHIVED' && (
                             <button
                               type="button"
-                              disabled={pubBusy}
+                              disabled={pubBusy || bulkPublishing}
                               onClick={() => void handleSetPublicationStatus(p, 'ARCHIVED')}
                               title="Archive product"
                               className="rounded-lg p-1.5 text-gray-600 hover:bg-gray-100 hover:text-[#111827] disabled:opacity-50"
@@ -709,25 +1375,28 @@ export function AdminProducts({
                           )}
                           <button
                             type="button"
+                            disabled={bulkPublishing}
                             onClick={() => void handleToggleActive(p)}
                             title={p.isActive ? 'Hide product' : 'Activate product'}
-                            className="rounded-lg p-1.5 text-gray-600 hover:bg-gray-100 hover:text-[#111827]"
+                            className="rounded-lg p-1.5 text-gray-600 hover:bg-gray-100 hover:text-[#111827] disabled:opacity-50"
                           >
                             {p.isActive ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                           </button>
                           <button
                             type="button"
+                            disabled={bulkPublishing}
                             onClick={() => openEdit(p)}
                             title="Edit product"
-                            className="rounded-lg p-1.5 text-[#7C3AED] hover:bg-[#F5F3FF]"
+                            className="rounded-lg p-1.5 text-[#7C3AED] hover:bg-[#F5F3FF] disabled:opacity-50"
                           >
                             <Pencil className="h-4 w-4" />
                           </button>
                           <button
                             type="button"
+                            disabled={bulkPublishing}
                             onClick={() => setDeleteTarget(p)}
                             title="Delete product"
-                            className="rounded-lg p-1.5 text-red-600 hover:bg-red-50"
+                            className="rounded-lg p-1.5 text-red-600 hover:bg-red-50 disabled:opacity-50"
                           >
                             <Trash2 className="h-4 w-4" />
                           </button>
@@ -1030,54 +1699,139 @@ export function AdminProducts({
                 )}
               </div>
 
-              {/* Admin-Only Supplier Cost, Margin & Discount Summary */}
+              {/* Admin-Only Supplier Cost, USD->INR Landed Breakdown & Margin Summary */}
               {editingSupplierProduct && (
                 <div className="rounded-xl border border-purple-200 bg-[#F5F3FF]/60 p-4">
-                  <p className="text-xs font-semibold text-[#111827]">
-                    Admin-Only Supplier Cost &amp; Pricing Check
-                  </p>
-                  <p className="mt-1 text-[11px] text-gray-600">
-                    Never exposed on the customer storefront. Verify currency before calculating INR selling margin.
-                  </p>
                   {(() => {
                     const sellNum = Number(form.sellingPrice) || 0;
                     const cmpNum = Number(form.compareAtPrice) || 0;
                     const discountPct = getDiscountPercentage(sellNum, cmpNum);
-                    const sameCurrency = editingSupplierProduct.wholesaleCurrency === 'INR';
-                    const margin = sameCurrency
-                      ? computeMarginMetrics(sellNum, editingSupplierProduct.supplierCost)
-                      : null;
+                    const catRule = resolveEffectiveCategoryRule(pricingRules, form.categoryId).rule;
+                    const breakdown = computeLandedPricingBreakdown({
+                      supplierCost: editingSupplierProduct.supplierCost,
+                      supplierCurrency: editingSupplierProduct.wholesaleCurrency,
+                      usdToInrRate: fxRateValid ? pricingRules.usdToInrRate : null,
+                      fallbackShippingCostInr: catRule.shippingCostInr,
+                      otherCostsInr: catRule.otherCostsInr,
+                      sellingPriceInr: sellNum,
+                    });
+                    const isUsd = editingSupplierProduct.wholesaleCurrency === 'USD';
+                    const isManualLocked = isProductManualPriceLocked(
+                      editingProduct?.productId,
+                      pricingRules
+                    );
+                    const ruleCalc = calculateRuleBasedPrice({
+                      supplierCostUsd: isUsd ? editingSupplierProduct.supplierCost : null,
+                      supplierCostInrDirect: !isUsd ? editingSupplierProduct.supplierCost : null,
+                      categoryId: form.categoryId,
+                      productId: editingProduct?.productId,
+                      existingSellingPrice: sellNum > 0 ? sellNum : undefined,
+                      existingCompareAtPrice: cmpNum > 0 ? cmpNum : undefined,
+                      rules: pricingRules,
+                    });
+
                     return (
-                      <div className="mt-3 grid grid-cols-2 gap-3 text-xs sm:grid-cols-4">
-                        <div className="rounded-lg border border-purple-100 bg-white p-2.5">
-                          <p className="text-[11px] text-gray-500">Supplier Cost ({editingSupplierProduct.wholesaleCurrency})</p>
-                          <p className="tabular-nums mt-0.5 font-bold text-[#111827]">
-                            {editingSupplierProduct.wholesaleCurrency === 'USD'
-                              ? `$${editingSupplierProduct.supplierCost.toFixed(2)} USD`
-                              : formatInr(editingSupplierProduct.supplierCost)}
-                          </p>
+                      <>
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div>
+                            <p className="text-xs font-semibold text-[#111827]">
+                              Admin-Only Supplier Cost &amp; INR Landed Pricing Breakdown
+                            </p>
+                            <p className="mt-0.5 text-[11px] text-gray-600">
+                              Never exposed on the customer storefront. FX Rate:{' '}
+                              <span className="font-semibold text-[#111827]">
+                                {fxRateValid ? `₹${pricingRules.usdToInrRate}/USD` : 'Not configured (Auto-pricing blocked)'}
+                              </span>
+                            </p>
+                          </div>
+                          {ruleCalc.valid && !isManualLocked && ruleCalc.sellingPrice > 0 && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setForm((prev) => ({
+                                  ...prev,
+                                  sellingPrice: String(ruleCalc.sellingPrice),
+                                  compareAtPrice: String(ruleCalc.compareAtPrice),
+                                }))
+                              }
+                              className="rounded-lg border border-[#7C3AED] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#7C3AED] hover:bg-[#7C3AED] hover:text-white"
+                            >
+                              Use Rule Price ({formatInr(ruleCalc.sellingPrice)})
+                            </button>
+                          )}
                         </div>
-                        <div className="rounded-lg border border-purple-100 bg-white p-2.5">
-                          <p className="text-[11px] text-gray-500">Discount vs MRP</p>
-                          <p className="tabular-nums mt-0.5 font-bold text-[#111827]">
-                            {discountPct > 0 ? `${discountPct}% off` : '0%'}
-                          </p>
+
+                        {breakdown.autoPricingBlocked && (
+                          <div className="mt-2.5 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[11px] font-medium text-red-800">
+                            {breakdown.blockReason}
+                          </div>
+                        )}
+
+                        <div className="mt-3 grid grid-cols-2 gap-2.5 text-xs sm:grid-cols-4">
+                          <div className="rounded-lg border border-purple-100 bg-white p-2.5">
+                            <p className="text-[11px] text-gray-500">Original Cost (USD)</p>
+                            <p className="tabular-nums mt-0.5 font-bold text-[#111827]">
+                              {isUsd ? formatUsd(editingSupplierProduct.supplierCost) : 'N/A (INR)'}
+                            </p>
+                          </div>
+                          <div className="rounded-lg border border-purple-100 bg-white p-2.5">
+                            <p className="text-[11px] text-gray-500">Converted Cost (INR)</p>
+                            <p className="tabular-nums mt-0.5 font-bold text-[#111827]">
+                              {formatInrWithDecimals(breakdown.convertedSupplierCostInr)}
+                            </p>
+                          </div>
+                          <div className="rounded-lg border border-purple-100 bg-white p-2.5">
+                            <p className="text-[11px] text-gray-500">Shipping Cost (INR)</p>
+                            <p className="tabular-nums mt-0.5 font-bold text-[#111827]">
+                              {formatInrWithDecimals(breakdown.shippingCostInr)}
+                            </p>
+                          </div>
+                          <div className="rounded-lg border border-purple-100 bg-white p-2.5">
+                            <p className="text-[11px] text-gray-500">Other Costs (INR)</p>
+                            <p className="tabular-nums mt-0.5 font-bold text-[#111827]">
+                              {formatInrWithDecimals(breakdown.otherCostsInr)}
+                            </p>
+                          </div>
+                          <div className="rounded-lg border border-purple-100 bg-white p-2.5">
+                            <p className="text-[11px] text-gray-500">Total Landed Cost (INR)</p>
+                            <p className="tabular-nums mt-0.5 font-bold text-[#111827]">
+                              {formatInrWithDecimals(breakdown.totalLandedCostInr)}
+                            </p>
+                          </div>
+                          <div className="rounded-lg border border-purple-100 bg-white p-2.5">
+                            <p className="text-[11px] text-gray-500">SKART Selling Price (INR)</p>
+                            <p className="tabular-nums mt-0.5 font-bold text-[#111827]">
+                              {sellNum > 0 ? formatInr(sellNum) : '₹0 (Draft)'}
+                              {discountPct > 0 ? (
+                                <span className="ml-1 text-[10px] font-medium text-gray-500">
+                                  ({discountPct}% off MRP)
+                                </span>
+                              ) : null}
+                            </p>
+                          </div>
+                          <div className="rounded-lg border border-purple-100 bg-white p-2.5">
+                            <p className="text-[11px] text-gray-500">Est. Gross Profit (INR)</p>
+                            <p
+                              className={`tabular-nums mt-0.5 font-bold ${
+                                breakdown.estimatedGrossProfitInr !== null &&
+                                breakdown.estimatedGrossProfitInr < 0
+                                  ? 'text-red-600'
+                                  : 'text-emerald-700'
+                              }`}
+                            >
+                              {breakdown.estimatedGrossProfitInr !== null
+                                ? `${formatInrWithDecimals(breakdown.estimatedGrossProfitInr)} (${breakdown.grossMarginPct ?? 0}%)`
+                                : '—'}
+                            </p>
+                          </div>
+                          <div className="rounded-lg border border-purple-100 bg-white p-2.5">
+                            <p className="text-[11px] text-gray-500">External SKU</p>
+                            <p className="mt-0.5 truncate font-mono text-[11px] font-semibold text-[#111827]">
+                              {editingSupplierProduct.externalSKU || editingSupplierProduct.supplierSKU}
+                            </p>
+                          </div>
                         </div>
-                        <div className="rounded-lg border border-purple-100 bg-white p-2.5">
-                          <p className="text-[11px] text-gray-500">Gross Margin</p>
-                          <p className="tabular-nums mt-0.5 font-bold text-[#111827]">
-                            {sameCurrency && margin?.hasValidCost
-                              ? `${margin.grossMarginPct}% (${formatInr(margin.profitInr)})`
-                              : 'Convert USD→INR first'}
-                          </p>
-                        </div>
-                        <div className="rounded-lg border border-purple-100 bg-white p-2.5">
-                          <p className="text-[11px] text-gray-500">External SKU</p>
-                          <p className="mt-0.5 truncate font-mono text-[11px] font-semibold text-[#111827]">
-                            {editingSupplierProduct.externalSKU || editingSupplierProduct.supplierSKU}
-                          </p>
-                        </div>
-                      </div>
+                      </>
                     );
                   })()}
                 </div>
@@ -1088,54 +1842,109 @@ export function AdminProducts({
                 <div className="rounded-xl border border-gray-200 p-4">
                   <div className="flex items-center justify-between">
                     <p className="text-xs font-semibold text-[#111827]">
-                      Imported Supplier Variants ({editingVariants.length}) — Admin Only
+                      Imported Supplier Variants ({editingVariants.length}) — Admin Only (USD → INR)
                     </p>
                     <p className="text-[11px] text-gray-500">
                       {editingVariants.filter((v) => v.isActive).length} active
                     </p>
                   </div>
                   <div className="mt-3 overflow-x-auto">
-                    <table className="w-full min-w-[560px] text-left text-xs">
+                    <table className="w-full min-w-[760px] text-left text-xs">
                       <thead className="border-b border-gray-200 text-[11px] font-semibold uppercase tracking-wide text-gray-500">
                         <tr>
                           <th className="py-2 pr-3">Variant / SKU</th>
-                          <th className="py-2 pr-3">Supplier Cost</th>
-                          <th className="py-2 pr-3">Stock</th>
-                          <th className="py-2 pr-3">Shipping</th>
+                          <th className="py-2 pr-3">Orig. Cost (USD)</th>
+                          <th className="py-2 pr-3">Converted (INR)</th>
+                          <th className="py-2 pr-3">Landed (INR)</th>
+                          <th className="py-2 pr-3">Selling (INR)</th>
+                          <th className="py-2 pr-3">Est. Profit (INR)</th>
+                          <th className="py-2 pr-3">Stock / Shipping</th>
                           <th className="py-2 text-right">Active</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-gray-100">
-                        {editingVariants.map((v) => (
-                          <tr key={v.variantId}>
-                            <td className="py-2 pr-3">
-                              <p className="font-semibold text-[#111827]">{v.variantName}</p>
-                              <p className="font-mono text-[11px] text-gray-500">{v.supplierSKU}</p>
-                            </td>
-                            <td className="tabular-nums py-2 pr-3 font-medium text-[#111827]">
-                              {v.currency === 'USD' ? `$${v.supplierCost.toFixed(2)} USD` : formatInr(v.supplierCost)}
-                            </td>
-                            <td className="py-2 pr-3 text-gray-700">
-                              {v.stockStatus}
-                              {v.verifiedStock !== null ? ` (${v.verifiedStock})` : ''}
-                            </td>
-                            <td className="py-2 pr-3 text-gray-700">{v.shippingStatus}</td>
-                            <td className="py-2 text-right">
-                              <button
-                                type="button"
-                                disabled={variantBusyId === v.variantId}
-                                onClick={() => void handleToggleVariantActive(v)}
-                                className={`rounded-md border px-2 py-1 text-[11px] font-semibold disabled:opacity-50 ${
-                                  v.isActive
-                                    ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
-                                    : 'border-gray-200 bg-gray-50 text-gray-600'
-                                }`}
-                              >
-                                {v.isActive ? 'Active' : 'Disabled'}
-                              </button>
-                            </td>
-                          </tr>
-                        ))}
+                        {editingVariants.map((v) => {
+                          const vPrice = calculateVariantPricingBreakdown({
+                            supplierCost: v.supplierCost,
+                            currency: v.currency,
+                            categoryId: form.categoryId,
+                            productSellingPriceInr: Number(form.sellingPrice) || 0,
+                            variantSellingPriceInr: v.sellingPrice,
+                            rules: pricingRules,
+                          });
+                          return (
+                            <tr key={v.variantId}>
+                              <td className="py-2 pr-3">
+                                <p className="font-semibold text-[#111827]">{v.variantName}</p>
+                                <p className="font-mono text-[11px] text-gray-500">{v.supplierSKU}</p>
+                              </td>
+                              <td className="tabular-nums py-2 pr-3 font-medium text-[#111827]">
+                                {v.currency === 'USD' ? formatUsd(v.supplierCost) : '—'}
+                              </td>
+                              <td className="tabular-nums py-2 pr-3 font-semibold text-[#111827]">
+                                {formatInrWithDecimals(vPrice.convertedSupplierCostInr)}
+                              </td>
+                              <td className="tabular-nums py-2 pr-3 text-gray-700">
+                                <p className="font-medium text-[#111827]">
+                                  {formatInrWithDecimals(vPrice.totalLandedCostInr)}
+                                </p>
+                                <p className="text-[10px] text-gray-500">
+                                  Ship ₹{vPrice.shippingCostInr} + Other ₹{vPrice.otherCostsInr}
+                                </p>
+                              </td>
+                              <td className="tabular-nums py-2 pr-3">
+                                {vPrice.effectiveSellingPriceInr > 0 ? (
+                                  <span className="font-semibold text-[#111827]">
+                                    {formatInr(vPrice.effectiveSellingPriceInr)}
+                                  </span>
+                                ) : vPrice.suggestedSellingPriceInr > 0 ? (
+                                  <span className="text-[11px] text-gray-500">
+                                    Rule: {formatInr(vPrice.suggestedSellingPriceInr)}
+                                  </span>
+                                ) : (
+                                  <span className="text-gray-400">—</span>
+                                )}
+                              </td>
+                              <td className="tabular-nums py-2 pr-3 font-semibold">
+                                {vPrice.estimatedGrossProfitInr !== null ? (
+                                  <span
+                                    className={
+                                      vPrice.estimatedGrossProfitInr < 0
+                                        ? 'text-red-600'
+                                        : 'text-emerald-700'
+                                    }
+                                  >
+                                    {formatInrWithDecimals(vPrice.estimatedGrossProfitInr)} (
+                                    {vPrice.grossMarginPct ?? 0}%)
+                                  </span>
+                                ) : (
+                                  <span className="text-gray-400">—</span>
+                                )}
+                              </td>
+                              <td className="py-2 pr-3 text-gray-700">
+                                <p>
+                                  {v.stockStatus}
+                                  {v.verifiedStock !== null ? ` (${v.verifiedStock})` : ''}
+                                </p>
+                                <p className="text-[10px] text-gray-500">{v.shippingStatus}</p>
+                              </td>
+                              <td className="py-2 text-right">
+                                <button
+                                  type="button"
+                                  disabled={variantBusyId === v.variantId}
+                                  onClick={() => void handleToggleVariantActive(v)}
+                                  className={`rounded-md border px-2 py-1 text-[11px] font-semibold disabled:opacity-50 ${
+                                    v.isActive
+                                      ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
+                                      : 'border-gray-200 bg-gray-50 text-gray-600'
+                                  }`}
+                                >
+                                  {v.isActive ? 'Active' : 'Disabled'}
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>
@@ -1179,15 +1988,6 @@ export function AdminProducts({
                     className="h-4 w-4 accent-[#7C3AED]"
                   />
                   <span className="font-medium text-[#111827]">Product COD Eligible</span>
-                </label>
-                <label className="inline-flex cursor-pointer items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={form.isDemoData}
-                    onChange={(e) => setForm({ ...form, isDemoData: e.target.checked })}
-                    className="h-4 w-4 accent-[#F97316]"
-                  />
-                  <span className="font-medium text-[#111827]">Flag as Demo Product</span>
                 </label>
               </div>
 
@@ -1247,6 +2047,112 @@ export function AdminProducts({
         onConfirm={() => void confirmDelete()}
         onCancel={() => setDeleteTarget(null)}
       />
+
+      {/* Bulk Publish Confirmation Dialog (Requirement 12 & 5) */}
+      {confirmBulkPlan && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="bulk-publish-confirm-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-[1px]"
+        >
+          <div className="w-full max-w-xl rounded-2xl border border-gray-200 bg-white p-6 shadow-2xl space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-emerald-50 text-emerald-700">
+                  <Rocket className="h-5 w-5" aria-hidden="true" />
+                </div>
+                <div>
+                  <h2
+                    id="bulk-publish-confirm-title"
+                    className="font-heading text-base font-bold text-[#111827]"
+                  >
+                    Confirm Bulk Product Publishing
+                  </h2>
+                  <p className="mt-1 text-sm text-gray-600">
+                    <strong>{confirmBulkPlan.eligibleToPublish.length}</strong>{' '}
+                    {confirmBulkPlan.eligibleToPublish.length === 1 ? 'product' : 'products'} will
+                    become public on the SKART customer storefront (
+                    <code className="text-xs">publicationStatus = &quot;PUBLISHED&quot;</code>,{' '}
+                    <code className="text-xs">isActive = true</code>).
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={bulkPublishing}
+                onClick={() => setConfirmBulkPlan(null)}
+                aria-label="Close bulk publish confirmation"
+                className="rounded-lg p-1 text-gray-400 hover:bg-gray-100 hover:text-[#111827] disabled:opacity-50"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            {confirmBulkPlan.eligibleToPublish.length > 0 && (
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-3 text-xs">
+                <p className="font-semibold text-emerald-900">
+                  Products Being Published ({confirmBulkPlan.eligibleToPublish.length})
+                </p>
+                <ul className="mt-1.5 max-h-32 space-y-1 overflow-y-auto text-emerald-950">
+                  {confirmBulkPlan.eligibleToPublish.map((item) => (
+                    <li key={item.productId} className="flex items-center justify-between gap-2">
+                      <span className="truncate font-medium">{item.name}</span>
+                      <span className="shrink-0 font-mono text-[11px] text-emerald-700">
+                        {item.categoryId}
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {confirmBulkPlan.blocked.length > 0 && (
+              <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-xs text-amber-950">
+                <p className="font-semibold">
+                  Blocked Products Excluded ({confirmBulkPlan.blocked.length})
+                </p>
+                <ul className="mt-1.5 max-h-32 space-y-1 overflow-y-auto">
+                  {confirmBulkPlan.blocked.map((b) => (
+                    <li key={b.productId}>
+                      <span className="font-semibold">{b.name}:</span> {b.blockers.join(' • ')}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {confirmBulkPlan.alreadyPublished.length > 0 && (
+              <p className="text-xs text-gray-500">
+                {confirmBulkPlan.alreadyPublished.length} already-published active product(s) will
+                remain unchanged.
+              </p>
+            )}
+
+            <div className="flex items-center justify-end gap-2.5 border-t border-gray-100 pt-4">
+              <button
+                type="button"
+                disabled={bulkPublishing}
+                onClick={() => setConfirmBulkPlan(null)}
+                className="rounded-lg border border-gray-300 bg-white px-4 py-2 text-sm font-semibold text-[#111827] hover:bg-gray-50 disabled:opacity-60"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={bulkPublishing || confirmBulkPlan.eligibleToPublish.length === 0}
+                onClick={() => void handleConfirmBulkPublish()}
+                data-testid="confirm-bulk-publish-btn"
+                className="rounded-lg bg-emerald-600 px-4 py-2 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-60"
+              >
+                {bulkPublishing
+                  ? `Publishing ${bulkProgress?.done ?? 0}/${bulkProgress?.total ?? confirmBulkPlan.eligibleToPublish.length}…`
+                  : `Publish ${confirmBulkPlan.eligibleToPublish.length} Product${confirmBulkPlan.eligibleToPublish.length === 1 ? '' : 's'}`}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

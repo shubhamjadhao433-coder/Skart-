@@ -14,9 +14,14 @@ import {
 } from 'firebase/firestore';
 import { httpsCallable } from 'firebase/functions';
 import { DEFAULT_ADMIN_COD_SETTINGS } from '../data/shippingAndCod';
-import { db, functions } from '../lib/firebase';
+import { auth, db, functions } from '../lib/firebase';
 import { uploadCatalogImage } from './storageService';
 import { fetchCjImageViaProxy } from './cjApiTransport';
+import {
+  executeBulkPublishBatches,
+  type BulkPublishExecutionResult,
+  type BulkPublishTargetItem,
+} from '../utils/bulkProductPublishing';
 import type {
   AdminApiLogRecord,
   AdminCategoryRecord,
@@ -386,7 +391,7 @@ function mapOrder(id: string, data: Record<string, unknown>): AdminOrderRecord {
     paymentStatus: (data.paymentStatus as FirestorePaymentStatus) || 'pending_verification',
     orderStatus: (data.orderStatus as FirestoreOrderStatus) || 'pending_verification',
     serverVerified: data.serverVerified === true,
-    isDemoOrder: data.isDemoOrder !== false,
+    isDemoOrder: data.isDemoOrder === true,
     createdAtIso: tsToIso(data.createdAt),
     updatedAtIso: tsToIso(data.updatedAt),
   };
@@ -1046,6 +1051,47 @@ export async function updateProductPublicationStatus(
   });
 }
 
+export type { BulkPublishExecutionResult, BulkPublishTargetItem };
+
+/**
+ * Publishes eligible products in bounded Firestore `writeBatch` chunks.
+ * Only modifies `publicationStatus = "PUBLISHED"`, `isActive = true`, and `updatedAt`,
+ * preserving all existing genuine product fields, images, variants, mappings, prices, and stock.
+ * Handles Firestore batch limits, unauthorized access, and partial chunk failures cleanly.
+ */
+export async function bulkPublishAdminProducts(
+  targets: readonly BulkPublishTargetItem[],
+  options?: {
+    batchSize?: number;
+    onProgress?: (done: number, total: number) => void;
+  }
+): Promise<BulkPublishExecutionResult> {
+  return executeBulkPublishBatches({
+    targets,
+    batchSize: options?.batchSize,
+    isAuthorized: Boolean(auth.currentUser),
+    onProgress: options?.onProgress,
+    commitBatch: async (chunk) => {
+      const batch = writeBatch(db);
+      for (const item of chunk) {
+        batch.update(doc(db, 'products', item.productId), {
+          publicationStatus: 'PUBLISHED',
+          isActive: true,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+    },
+    commitSingle: async (item) => {
+      await updateDoc(doc(db, 'products', item.productId), {
+        publicationStatus: 'PUBLISHED',
+        isActive: true,
+        updatedAt: serverTimestamp(),
+      });
+    },
+  });
+}
+
 export async function updateProductVariantAdmin(
   variantId: string,
   updates: {
@@ -1097,28 +1143,43 @@ export async function tryUploadCjImagesToStorage(params: {
       };
       continue;
     }
-    try {
-      const blob = await fetchCjImageViaProxy({ url, idToken: params.idToken });
-      if (!blob.type.startsWith('image/') || blob.size === 0 || blob.size >= 5 * 1024 * 1024) {
+
+    let lastError = 'Storage upload failed';
+    let succeeded = false;
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        const blob = await fetchCjImageViaProxy({ url, idToken: params.idToken });
+        if (!blob.type.startsWith('image/') || blob.size === 0 || blob.size >= 5 * 1024 * 1024) {
+          result[url] = {
+            finalUrl: url,
+            status: 'failed',
+            error: 'Invalid image type or size from proxy.',
+          };
+          succeeded = true; // terminal validation failure, do not retry
+          break;
+        }
+        const ext = blob.type.split('/')[1]?.replace('jpeg', 'jpg') || 'jpg';
+        const file = new File([blob], `cj-${i + 1}.${ext}`, { type: blob.type });
+        const uploaded = await uploadCatalogImage('products', entityId, file);
         result[url] = {
-          finalUrl: url,
-          status: 'failed',
-          error: 'Invalid image type or size from proxy.',
+          finalUrl: uploaded.downloadUrl,
+          status: 'storage_uploaded',
         };
-        continue;
+        succeeded = true;
+        break;
+      } catch (err) {
+        lastError = redactCjSecrets(err instanceof Error ? err.message : 'Storage upload failed').slice(0, 140);
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 500 * Math.pow(2, attempt)));
+        }
       }
-      const ext = blob.type.split('/')[1]?.replace('jpeg', 'jpg') || 'jpg';
-      const file = new File([blob], `cj-${i + 1}.${ext}`, { type: blob.type });
-      const uploaded = await uploadCatalogImage('products', entityId, file);
-      result[url] = {
-        finalUrl: uploaded.downloadUrl,
-        status: 'storage_uploaded',
-      };
-    } catch (err) {
+    }
+
+    if (!succeeded) {
       result[url] = {
         finalUrl: url,
         status: 'failed',
-        error: redactCjSecrets(err instanceof Error ? err.message : 'Storage upload failed').slice(0, 140),
+        error: lastError,
       };
     }
   }

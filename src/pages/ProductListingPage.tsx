@@ -242,12 +242,9 @@ export function ProductListingPage() {
           <h1 className="font-heading text-3xl font-bold text-[#111827]">{pageTitle}</h1>
           <p className="mt-1 text-sm text-gray-600">
             <span className="tabular-nums font-semibold text-[#111827]">{filteredProducts.length}</span>{' '}
-            {filteredProducts.length === 1 ? 'demo product' : 'demo products'}
+            {filteredProducts.length === 1 ? 'product' : 'products'}
             {filters.maxPrice !== null ? ` · up to ${formatInr(filters.maxPrice)}` : ''}
-            {' · '}
-            {catalogSource === 'firestore'
-              ? 'Loaded from Firestore (demo data)'
-              : 'Local demo catalog (live supplier sync disabled)'}
+            {catalogSource === 'error' ? ' · Unable to reach catalogue right now' : ''}
           </p>
         </div>
 
@@ -314,18 +311,22 @@ export function ProductListingPage() {
           {filteredProducts.length === 0 ? (
             <div className="rounded-xl border border-gray-200 bg-white px-6 py-16 text-center">
               <h2 className="font-heading text-xl font-semibold text-[#111827]">
-                No matching products found
+                {products.length === 0 ? 'No products available yet.' : 'No matching products found'}
               </h2>
               <p className="mx-auto mt-2 max-w-md text-sm text-gray-600">
-                Try broadening your price range, switching categories, or clearing your search keywords.
+                {products.length === 0
+                  ? 'Products will appear here when they are added to the catalogue.'
+                  : 'Try broadening your price range, switching categories, or clearing your search keywords.'}
               </p>
-              <button
-                type="button"
-                onClick={resetFilters}
-                className="mt-6 rounded-lg bg-[#7C3AED] px-6 py-2.5 text-sm font-semibold text-white hover:bg-[#6D28D9]"
-              >
-                Reset Filters
-              </button>
+              {hasActiveFilters && (
+                <button
+                  type="button"
+                  onClick={resetFilters}
+                  className="mt-6 rounded-lg bg-[#7C3AED] px-6 py-2.5 text-sm font-semibold text-white hover:bg-[#6D28D9]"
+                >
+                  Reset Filters
+                </button>
+              )}
             </div>
           ) : (
             <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 xl:grid-cols-3">

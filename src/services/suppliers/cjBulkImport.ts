@@ -3,6 +3,11 @@ import type {
   InventoryAvailabilityStatus,
 } from './cjDropshippingClient.ts';
 import type { CjImportStatus, ProductPublicationStatus } from './cjProductImport.ts';
+import {
+  computeLandedPricingBreakdown,
+  convertUsdToInr,
+  isValidExchangeRate,
+} from '../currencyConversionService.ts';
 
 /**
  * Pure, deterministic Bulk Category Product Import & Publishing Engine.
@@ -29,11 +34,12 @@ export const SKART_BULK_CATEGORIES = [
 export type SkartBulkCategoryId = (typeof SKART_BULK_CATEGORIES)[number]['id'];
 
 export const CJ_MAX_PAGE_SIZE = 50; // Match server route validated max (size <= 50)
-export const BULK_MAX_AUTO_ITEMS = 1000; // Hard safety cap protecting CJ points budget
+export const BULK_MAX_AUTO_ITEMS = 1000; // Per-batch safety cap protecting CJ points budget (resumable across batches for 23,000+ catalogues)
 export const BULK_MAX_AUTO_PAGES = 20;
 
 export interface PaginationPlan {
   requestedQty: number | 'all';
+  startPage: number;
   pageSize: number;
   pagesToFetch: number[];
   effectiveCap: number;
@@ -44,14 +50,17 @@ export interface PaginationPlan {
 /**
  * Computes an official paginated CJ listV2 fetch plan respecting documented limits
  * and real totalRecords/totalPages returned by CJ API.
+ * Supports `startPage` so 23,000+ catalogues can be discovered across resumable batches.
  */
 export function computeBulkPaginationPlan(input: {
   targetQty: number | 'all';
+  startPage?: number;
   pageSize?: number;
   knownTotalRecords?: number | null;
   knownTotalPages?: number | null;
   pointsPerPage?: number;
 }): PaginationPlan {
+  const startPage = Math.max(1, Math.min(1000, Math.floor(input.startPage ?? 1)));
   const pageSize = Math.max(1, Math.min(CJ_MAX_PAGE_SIZE, Math.floor(input.pageSize ?? CJ_MAX_PAGE_SIZE)));
   const pointsPerPage = Math.max(0, Math.floor(input.pointsPerPage ?? 50));
 
@@ -60,27 +69,32 @@ export function computeBulkPaginationPlan(input: {
       ? BULK_MAX_AUTO_ITEMS
       : Math.max(1, Math.min(BULK_MAX_AUTO_ITEMS, Math.floor(input.targetQty)));
 
-  const recordsBound =
+  const offsetItems = (startPage - 1) * pageSize;
+  const remainingRecords =
     typeof input.knownTotalRecords === 'number' && Number.isFinite(input.knownTotalRecords) && input.knownTotalRecords >= 0
-      ? Math.min(maxItemsAllowed, Math.floor(input.knownTotalRecords))
+      ? Math.max(0, Math.floor(input.knownTotalRecords) - offsetItems)
       : maxItemsAllowed;
 
+  const recordsBound = Math.min(maxItemsAllowed, remainingRecords);
   const neededPages = recordsBound === 0 ? 0 : Math.ceil(recordsBound / pageSize);
-  const pagesBound =
+
+  const remainingPages =
     typeof input.knownTotalPages === 'number' && Number.isFinite(input.knownTotalPages) && input.knownTotalPages >= 0
-      ? Math.min(neededPages, Math.floor(input.knownTotalPages))
+      ? Math.max(0, Math.floor(input.knownTotalPages) - (startPage - 1))
       : neededPages;
 
+  const pagesBound = Math.min(neededPages, remainingPages);
   const finalPageCount = Math.min(pagesBound, BULK_MAX_AUTO_PAGES);
   const truncatedBySafetyCap =
     (input.targetQty === 'all' &&
-      ((typeof input.knownTotalRecords === 'number' && input.knownTotalRecords > BULK_MAX_AUTO_ITEMS) ||
-        (typeof input.knownTotalPages === 'number' && input.knownTotalPages > BULK_MAX_AUTO_PAGES))) ||
+      ((typeof input.knownTotalRecords === 'number' && remainingRecords > BULK_MAX_AUTO_ITEMS) ||
+        (typeof input.knownTotalPages === 'number' && remainingPages > BULK_MAX_AUTO_PAGES))) ||
     (typeof input.targetQty === 'number' && input.targetQty > BULK_MAX_AUTO_ITEMS);
 
-  const pagesToFetch = Array.from({ length: finalPageCount }, (_, idx) => idx + 1);
+  const pagesToFetch = Array.from({ length: finalPageCount }, (_, idx) => startPage + idx);
   return {
     requestedQty: input.targetQty,
+    startPage,
     pageSize,
     pagesToFetch,
     effectiveCap: recordsBound,
@@ -99,6 +113,10 @@ export interface BulkPricingConfig {
   percentageMarkup: number;
   /** Fixed INR markup added on top of converted base cost (e.g. 400 = +₹400). */
   fixedMarkupInr: number;
+  /** Optional shipping estimate in INR included when computing landed cost. */
+  shippingCostInr?: number;
+  /** Optional handling/other costs in INR included when computing landed cost. */
+  otherCostsInr?: number;
   /** Optional MRP compare-at buffer above selling price (e.g. 25 = +25% MRP). */
   compareAtBufferPct: number;
   /** Round selling price cleanly to nearest *9 (e.g. 1249) when >= 100. */
@@ -107,7 +125,12 @@ export interface BulkPricingConfig {
 
 export interface ComputedBulkPrice {
   valid: boolean;
+  fxRateValid: boolean;
+  originalSupplierCostUsd: number | null;
   baseCostInr: number | null;
+  shippingCostInr: number;
+  otherCostsInr: number;
+  totalLandedCostInr: number | null;
   sellingPrice: number;
   compareAtPrice: number;
   estimatedMarginPct: number | null;
@@ -125,6 +148,7 @@ export function roundPriceToNine(amount: number): number {
 /**
  * Computes candidate INR selling price & compare-at price for admin preview/application.
  * NEVER auto-copies supplierCost USD directly as INR sellingPrice.
+ * Blocks automatic pricing cleanly when exchange rate is missing or invalid.
  */
 export function computeBulkSellingPrice(input: {
   supplierCostUsd: number | null;
@@ -132,15 +156,35 @@ export function computeBulkSellingPrice(input: {
   existingSellingPrice?: number;
   manualSellingPrice?: number | null;
   manualCompareAtPrice?: number | null;
+  shippingCostInr?: number | null;
+  otherCostsInr?: number | null;
 }): ComputedBulkPrice {
-  const fx = Number(input.config.usdToInrRate);
+  const fxValid = isValidExchangeRate(input.config.usdToInrRate);
+  const shipInr = Math.max(
+    0,
+    Number(input.shippingCostInr ?? input.config.shippingCostInr ?? 0) || 0
+  );
+  const otherInr = Math.max(
+    0,
+    Number(input.otherCostsInr ?? input.config.otherCostsInr ?? 0) || 0
+  );
+  const landed = computeLandedPricingBreakdown({
+    supplierCost: input.supplierCostUsd,
+    supplierCurrency: 'USD',
+    usdToInrRate: fxValid ? input.config.usdToInrRate : null,
+    shippingCostInr: shipInr,
+    otherCostsInr: otherInr,
+  });
+
+  const baseCostInr = landed.convertedSupplierCostInr;
+  const totalLandedCostInr = landed.totalLandedCostInr;
   const hasValidCost =
+    fxValid &&
     typeof input.supplierCostUsd === 'number' &&
     Number.isFinite(input.supplierCostUsd) &&
     input.supplierCostUsd > 0 &&
-    Number.isFinite(fx) &&
-    fx > 0;
-  const baseCostInr = hasValidCost ? Math.round(input.supplierCostUsd! * fx * 100) / 100 : null;
+    baseCostInr !== null &&
+    totalLandedCostInr !== null;
 
   const bufferPct = Number.isFinite(input.config.compareAtBufferPct)
     ? Math.max(0, Math.min(300, input.config.compareAtBufferPct))
@@ -159,30 +203,45 @@ export function computeBulkSellingPrice(input: {
       typeof input.existingSellingPrice === 'number' && input.existingSellingPrice > 0
         ? Math.round(input.existingSellingPrice)
         : 0;
-  } else if (!hasValidCost || baseCostInr === null) {
+  } else if (!hasValidCost || totalLandedCostInr === null) {
     return {
       valid: false,
+      fxRateValid: fxValid,
+      originalSupplierCostUsd: landed.originalSupplierCostUsd,
       baseCostInr: null,
-      sellingPrice: input.existingSellingPrice && input.existingSellingPrice > 0 ? input.existingSellingPrice : 0,
+      shippingCostInr: shipInr,
+      otherCostsInr: otherInr,
+      totalLandedCostInr: null,
+      sellingPrice:
+        input.existingSellingPrice && input.existingSellingPrice > 0
+          ? Math.round(input.existingSellingPrice)
+          : 0,
       compareAtPrice: 0,
       estimatedMarginPct: null,
       estimatedProfitInr: null,
-      reason: 'Valid supplier cost (USD) and USD→INR rate required for markup calculation.',
+      reason:
+        landed.blockReason ||
+        'Valid supplier cost (USD) and USD→INR rate required for markup calculation.',
     };
   } else if (input.config.mode === 'percentage') {
     const pct = Math.max(0, Math.min(1000, Number(input.config.percentageMarkup) || 0));
-    const raw = baseCostInr * (1 + pct / 100);
+    const raw = totalLandedCostInr * (1 + pct / 100);
     sellingPrice = input.config.roundToNine ? roundPriceToNine(raw) : Math.ceil(raw);
   } else {
     const fixed = Math.max(0, Number(input.config.fixedMarkupInr) || 0);
-    const raw = baseCostInr + fixed;
+    const raw = totalLandedCostInr + fixed;
     sellingPrice = input.config.roundToNine ? roundPriceToNine(raw) : Math.ceil(raw);
   }
 
   if (sellingPrice <= 0) {
     return {
       valid: false,
+      fxRateValid: fxValid,
+      originalSupplierCostUsd: landed.originalSupplierCostUsd,
       baseCostInr,
+      shippingCostInr: shipInr,
+      otherCostsInr: otherInr,
+      totalLandedCostInr,
       sellingPrice: 0,
       compareAtPrice: 0,
       estimatedMarginPct: null,
@@ -205,15 +264,22 @@ export function computeBulkSellingPrice(input: {
   if (compareAtPrice < sellingPrice) compareAtPrice = sellingPrice;
 
   const estimatedProfitInr =
-    baseCostInr !== null ? Math.round((sellingPrice - baseCostInr) * 100) / 100 : null;
+    totalLandedCostInr !== null
+      ? Math.round((sellingPrice - totalLandedCostInr) * 100) / 100
+      : null;
   const estimatedMarginPct =
-    baseCostInr !== null && sellingPrice > 0
-      ? Math.round(((sellingPrice - baseCostInr) / sellingPrice) * 1000) / 10
+    totalLandedCostInr !== null && sellingPrice > 0
+      ? Math.round(((sellingPrice - totalLandedCostInr) / sellingPrice) * 1000) / 10
       : null;
 
   return {
     valid: true,
+    fxRateValid: fxValid,
+    originalSupplierCostUsd: landed.originalSupplierCostUsd,
     baseCostInr,
+    shippingCostInr: shipInr,
+    otherCostsInr: otherInr,
+    totalLandedCostInr,
     sellingPrice,
     compareAtPrice,
     estimatedMarginPct,
@@ -334,13 +400,18 @@ export function evaluateBulkPublishEligibility(
   } else if (
     input.requirePositiveMargin !== false &&
     typeof input.supplierCostUsd === 'number' &&
-    input.supplierCostUsd > 0 &&
-    typeof input.usdToInrRate === 'number' &&
-    input.usdToInrRate > 0
+    input.supplierCostUsd > 0
   ) {
-    const costInr = input.supplierCostUsd * input.usdToInrRate;
-    if (input.sellingPrice <= costInr) {
-      blockers.push(`Selling price (₹${input.sellingPrice}) does not exceed estimated cost (₹${Math.ceil(costInr)}).`);
+    const conv = convertUsdToInr(input.supplierCostUsd, input.usdToInrRate, 2);
+    if (!conv.ok || conv.inrAmount === null) {
+      blockers.push(
+        conv.error || 'Configure a valid USD→INR exchange rate before validating margin.'
+      );
+      pricingInvalid = true;
+    } else if (input.sellingPrice <= conv.inrAmount) {
+      blockers.push(
+        `Selling price (₹${input.sellingPrice}) does not exceed converted cost (₹${Math.ceil(conv.inrAmount)}).`
+      );
       pricingInvalid = true;
     }
   }
@@ -363,55 +434,91 @@ export interface BulkItemProgressRow {
   validation?: BulkPublishValidationResult;
   missingCategoryMapping?: boolean;
   invalidProductData?: boolean;
+  missingImages?: boolean;
+  unknownInventory?: boolean;
 }
 
 export interface BulkProgressSummary {
   totalDiscovered: number;
+  totalImported: number;
+  importPending: number;
+  importSuccessful: number;
   successfullyImported: number;
   alreadyImported: number;
   failedImports: number;
+  importFailed: number;
+  missingImages: number;
   missingCategoryMappings: number;
   invalidProductData: number;
+  invalidPricing: number;
+  unknownInventory: number;
   stockUnavailable: number;
+  indiaShippingUnavailable: number;
   shippingUnavailable: number;
   readyToPublish: number;
   publishedProducts: number;
+  progressPct: number;
 }
 
 export function summarizeBulkProgress(rows: BulkItemProgressRow[]): BulkProgressSummary {
   const s: BulkProgressSummary = {
     totalDiscovered: rows.length,
+    totalImported: 0,
+    importPending: 0,
+    importSuccessful: 0,
     successfullyImported: 0,
     alreadyImported: 0,
     failedImports: 0,
+    importFailed: 0,
+    missingImages: 0,
     missingCategoryMappings: 0,
     invalidProductData: 0,
+    invalidPricing: 0,
+    unknownInventory: 0,
     stockUnavailable: 0,
+    indiaShippingUnavailable: 0,
     shippingUnavailable: 0,
     readyToPublish: 0,
     publishedProducts: 0,
+    progressPct: 0,
   };
 
   for (const r of rows) {
     if (r.importStatus === 'IMPORTED_DRAFT' || r.importStatus === 'NEEDS_ADMIN_REVIEW' || r.importStatus === 'IMPORTED') {
       s.successfullyImported += 1;
+      s.importSuccessful += 1;
     } else if (r.importStatus === 'ALREADY_IMPORTED') {
       s.alreadyImported += 1;
     } else if (r.importStatus === 'IMPORT_FAILED') {
       s.failedImports += 1;
+      s.importFailed += 1;
+    } else if (r.importStatus === 'NOT_IMPORTED' || r.importStatus === 'IMPORTING') {
+      s.importPending += 1;
     }
 
+    if (r.missingImages) {
+      s.missingImages += 1;
+    }
     if (r.importStatus === 'NEEDS_CATEGORY_MAPPING' || r.missingCategoryMapping || r.validation?.missingCategoryMapping) {
       s.missingCategoryMappings += 1;
     }
     if (r.invalidProductData || r.validation?.invalidProductData) {
       s.invalidProductData += 1;
     }
+    if (r.validation?.pricingInvalid) {
+      s.invalidPricing += 1;
+    }
+    if (r.unknownInventory) {
+      s.unknownInventory += 1;
+    } else if (r.validation?.stockUnavailable && r.validation.blockers.some((b) => /UNKNOWN/i.test(b))) {
+      s.unknownInventory += 1;
+    }
     if (r.validation?.stockUnavailable) {
       s.stockUnavailable += 1;
     }
     if (r.validation?.shippingUnavailable) {
       s.shippingUnavailable += 1;
+      s.indiaShippingUnavailable += 1;
     }
     if (r.publicationStatus === 'PUBLISHED') {
       s.publishedProducts += 1;
@@ -420,7 +527,61 @@ export function summarizeBulkProgress(rows: BulkItemProgressRow[]): BulkProgress
     }
   }
 
+  s.totalImported = s.successfullyImported + s.alreadyImported;
+  const terminalProcessed =
+    s.successfullyImported +
+    s.alreadyImported +
+    s.failedImports +
+    rows.filter((r) => r.importStatus === 'NEEDS_CATEGORY_MAPPING').length;
+  s.progressPct =
+    s.totalDiscovered > 0 ? Math.min(100, Math.round((terminalProcessed / s.totalDiscovered) * 100)) : 0;
+
   return s;
+}
+
+export type BulkImportActionMode =
+  | 'selected'
+  | 'eligible'
+  | 'first100'
+  | 'batch500'
+  | 'batch1000'
+  | 'entire_category'
+  | 'resume_failed'
+  | 'resume_pending';
+
+export interface QueueCandidateRow {
+  cjProductId: string;
+  alreadyExists: boolean;
+  hasCategoryMapping: boolean;
+  importStatus: CjImportStatus | 'NOT_IMPORTED' | 'IMPORTED';
+}
+
+export function selectBulkImportQueueTargets<T extends QueueCandidateRow>(
+  rows: T[],
+  mode: BulkImportActionMode,
+  selectedIds: Record<string, boolean>
+): T[] {
+  if (mode === 'resume_failed') {
+    return rows.filter((r) => r.importStatus === 'IMPORT_FAILED');
+  }
+  if (mode === 'resume_pending') {
+    return rows.filter(
+      (r) =>
+        !r.alreadyExists &&
+        (r.importStatus === 'NOT_IMPORTED' || r.importStatus === 'IMPORT_FAILED' || r.importStatus === 'IMPORTING')
+    );
+  }
+  if (mode === 'selected') {
+    return rows.filter((r) => Boolean(selectedIds[r.cjProductId]));
+  }
+  if (mode === 'eligible') {
+    return rows.filter((r) => !r.alreadyExists && r.hasCategoryMapping);
+  }
+  if (mode === 'entire_category') {
+    return rows.filter((r) => !r.alreadyExists).slice(0, BULK_MAX_AUTO_ITEMS);
+  }
+  const limit = mode === 'first100' ? 100 : mode === 'batch500' ? 500 : BULK_MAX_AUTO_ITEMS;
+  return rows.filter((r) => !r.alreadyExists).slice(0, limit);
 }
 
 export async function retryWithBackoff<T>(
@@ -504,9 +665,17 @@ export async function runControlledBatch<T>(
   return { processedCount, aborted: false };
 }
 
+export type BulkJobLifecycleStatus =
+  | 'idle'
+  | 'running'
+  | 'paused'
+  | 'stopped'
+  | 'completed'
+  | 'error';
+
 export interface BulkJobCheckpoint {
   version: 1;
-  skartCategoryId: SkartBulkCategoryId;
+  skartCategoryId: SkartBulkCategoryId | 'all';
   savedAtIso: string;
   targetQty: number | 'all';
   totalPagesDiscovered: number;
@@ -516,6 +685,17 @@ export interface BulkJobCheckpoint {
   skippedProductIds: string[];
   failedProductIds: string[];
   pricingConfig: BulkPricingConfig;
+  // Optional Phase 6 resumable metadata (backward-compatible with v1 tests)
+  jobStatus?: BulkJobLifecycleStatus;
+  browseScope?: 'category' | 'all_categories';
+  cjCategoryId?: string;
+  searchKeyWord?: string;
+  startSellPrice?: number | null;
+  endSellPrice?: number | null;
+  totalRecordsReported?: number;
+  variantsImportedCount?: number;
+  imagesSavedCount?: number;
+  apiPointsConsumed?: number;
 }
 
 export const BULK_CHECKPOINT_KEY_PREFIX = 'skart_cj_bulk_checkpoint_v1_';

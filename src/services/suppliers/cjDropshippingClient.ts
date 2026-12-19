@@ -796,7 +796,7 @@ export async function refreshCjAccessToken(params: {
 // ==================================================================
 
 export const CJ_LIST_V2_MAX_PAGE = 1000;
-export const CJ_LIST_V2_MAX_SIZE = 20; // Controlled cap: listV2 consumes 50 API points/request
+export const CJ_LIST_V2_MAX_SIZE = 50; // Controlled cap: listV2 consumes 50 API points/request
 export const CJ_LIST_V2_DEFAULT_SIZE = 10;
 export const CJ_LIST_V2_POINTS_PER_REQUEST = 50;
 

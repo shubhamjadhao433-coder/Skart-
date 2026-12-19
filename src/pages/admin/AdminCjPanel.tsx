@@ -36,6 +36,11 @@ import {
   planCjProductImport,
   type CjImportStatus,
 } from '../../services/suppliers/cjProductImport';
+import {
+  CJ_REQUIRED_LIVE_ENDPOINTS,
+  clampDiagnosticDiscoveryLimit,
+  type CjLiveDiagnosticsSnapshot,
+} from '../../services/suppliers/cjDiagnostics';
 import { invokeCjBackend } from '../../services/cjApiTransport';
 import { AdminCjBulkImportSection } from './AdminCjBulkImportSection';
 import {
@@ -64,10 +69,28 @@ import type {
   AdminSupplierProductRecord,
   AdminSupplierShippingQuoteRecord,
 } from '../../types/admin';
+import {
+  computeLandedPricingBreakdown,
+  convertAmountToInr,
+  convertUsdToInr,
+  formatInrWithDecimals,
+  formatUsd,
+  isValidExchangeRate,
+} from '../../services/currencyConversionService';
+import {
+  calculateRuleBasedPrice,
+  calculateVariantPricingBreakdown,
+  loadAdminPricingRules,
+  resolveEffectiveCategoryRule,
+  subscribeAdminPricingRules,
+  type AdminPricingRulesState,
+} from '../../utils/pricingRules';
 import { DEFAULT_CATEGORIES_SEED } from '../../utils/adminMetrics';
 
 interface AdminCjPanelProps {
   meta: AdminCjSyncMeta | null;
+  cjDiagnostics?: CjLiveDiagnosticsSnapshot | null;
+  onDiagnosticsUpdated?: (next: CjLiveDiagnosticsSnapshot) => void;
   supplierCategories: AdminSupplierCategoryRecord[];
   supplierShippingQuotes: AdminSupplierShippingQuoteRecord[];
   skartCategories: AdminCategoryRecord[];
@@ -81,12 +104,41 @@ interface AdminCjPanelProps {
   onNotify: (msg: string, tone?: 'success' | 'error' | 'info') => void;
 }
 
-interface CjTestAuthResponse {
+interface CjTestAuthResponse extends Partial<CjLiveDiagnosticsSnapshot> {
   status: CjConnectionLabel;
   errorCode?: string;
   message: string;
   checkedAtIso: string;
   tokenExpiresAtIso?: string;
+}
+
+interface CjDiagnosticDiscoveryProduct {
+  id: string;
+  nameEn: string;
+  sku: string;
+  sellPrice: string | null;
+  currency: string;
+  categoryName: string;
+  bigImage: string;
+  warehouseInventoryNum: number | null;
+}
+
+interface CjDiagnosticDiscoveryResponse {
+  ok: boolean;
+  tested: boolean;
+  readOnly: true;
+  importedCount: 0;
+  publishedCount: 0;
+  limit: number;
+  testedAtIso: string;
+  sourceEndpoint: string;
+  totalAvailableRecords?: number;
+  apiPointsUsedThisRequest?: number;
+  sessionApiPointsConsumed?: number;
+  errorCode?: string;
+  reason: string;
+  diagnostics?: CjLiveDiagnosticsSnapshot;
+  products: CjDiagnosticDiscoveryProduct[];
 }
 
 interface CjCategoriesResponse {
@@ -193,6 +245,16 @@ function formatTs(iso?: string): string {
   return Number.isNaN(d.getTime()) ? 'Never' : d.toLocaleString('en-IN');
 }
 
+function parseCjUsdPrice(raw: string | number | null | undefined): number | null {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) && raw > 0 ? raw : null;
+  }
+  if (!raw) return null;
+  const first = String(raw).split(/[-–—]/)[0]?.replace(/[^0-9.]/g, '') ?? '';
+  const num = Number(first);
+  return first && Number.isFinite(num) && num > 0 ? num : null;
+}
+
 function shippingStatusBadgeClass(status: CjShippingVerificationStatus | undefined): string {
   switch (status) {
     case 'SHIPPING_AVAILABLE':
@@ -215,6 +277,8 @@ const PAGE_SIZE = 40;
 
 export function AdminCjPanel({
   meta,
+  cjDiagnostics,
+  onDiagnosticsUpdated,
   supplierCategories,
   supplierShippingQuotes,
   skartCategories,
@@ -228,13 +292,27 @@ export function AdminCjPanel({
   onNotify,
 }: AdminCjPanelProps) {
   const [testing, setTesting] = useState(false);
-  const [liveStatus, setLiveStatus] = useState<CjConnectionLabel | null>(null);
+  const [pricingRules, setPricingRules] = useState<AdminPricingRulesState>(() =>
+    loadAdminPricingRules()
+  );
+  const [liveStatus, setLiveStatus] = useState<CjConnectionLabel | null>(
+    cjDiagnostics?.status ?? null
+  );
+  const [serverDiag, setServerDiag] = useState<CjLiveDiagnosticsSnapshot | null>(
+    cjDiagnostics ?? null
+  );
   const [lastResult, setLastResult] = useState<{
     status: CjConnectionLabel;
     message: string;
     checkedAtIso: string;
     tokenExpiresAtIso?: string;
   } | null>(null);
+
+  // Safe Read-Only Live Product Discovery Diagnostic Test (Max 5 products, no import/publish)
+  const [diagTesting, setDiagTesting] = useState(false);
+  const [diagKeyword, setDiagKeyword] = useState('');
+  const [diagLimit, setDiagLimit] = useState('5');
+  const [diagResult, setDiagResult] = useState<CjDiagnosticDiscoveryResponse | null>(null);
 
   // Phase 5A: CJ Category Fetching & Mapping State
   const [fetchingCats, setFetchingCats] = useState(false);
@@ -422,9 +500,13 @@ export function AdminCjPanel({
     return map;
   }, [skartOptions]);
 
-  const statusLabel: CjConnectionLabel = liveStatus ?? toStatusLabel(meta?.connectionStatus);
-  const displayedCheckedAt = lastResult?.checkedAtIso || meta?.lastAuthCheckAtIso;
-  const displayedExpiry = lastResult?.tokenExpiresAtIso || meta?.tokenExpiresAtIso;
+  const effectiveDiag = serverDiag ?? cjDiagnostics ?? null;
+  const statusLabel: CjConnectionLabel =
+    liveStatus ?? effectiveDiag?.status ?? toStatusLabel(meta?.connectionStatus);
+  const displayedCheckedAt =
+    lastResult?.checkedAtIso || effectiveDiag?.checkedAtIso || meta?.lastAuthCheckAtIso;
+  const displayedExpiry =
+    lastResult?.tokenExpiresAtIso || effectiveDiag?.tokenExpiresAtIso || meta?.tokenExpiresAtIso;
 
   useEffect(() => {
     let active = true;
@@ -439,18 +521,15 @@ export function AdminCjPanel({
           idToken,
         });
         if (!active) return;
-        if (payload.checkedAtIso && ALLOWED_STATUS_LABELS.has(payload.status)) {
+        if (ALLOWED_STATUS_LABELS.has(payload.status)) {
           setLiveStatus(payload.status);
-          setLastResult({
-            status: payload.status,
-            message:
-              typeof payload.message === 'string' && payload.message.trim()
-                ? payload.message
-                : payload.status,
-            checkedAtIso: payload.checkedAtIso,
-            tokenExpiresAtIso: payload.tokenExpiresAtIso,
-          });
-        } else if (typeof payload.message === 'string' && payload.message.trim()) {
+        }
+        if (typeof payload.liveProductApisStatusLabel === 'string') {
+          const snap = payload as CjLiveDiagnosticsSnapshot;
+          setServerDiag(snap);
+          onDiagnosticsUpdated?.(snap);
+        }
+        if (typeof payload.message === 'string' && payload.message.trim()) {
           setLastResult({
             status: ALLOWED_STATUS_LABELS.has(payload.status) ? payload.status : 'Not Configured',
             message: payload.message,
@@ -459,14 +538,16 @@ export function AdminCjPanel({
           });
         }
       } catch {
-        // Keep existing Firestore meta status if server status endpoint is unavailable
+        // Keep existing state if server status endpoint is temporarily unreachable
       }
     };
     void loadServerStatus();
     return () => {
       active = false;
     };
-  }, []);
+  }, [onDiagnosticsUpdated]);
+
+  useEffect(() => subscribeAdminPricingRules(setPricingRules), []);
 
   const filteredFetchedCats = useMemo(() => {
     if (!catPayload) return [];
@@ -488,6 +569,34 @@ export function AdminCjPanel({
       : statusLabel === 'Authentication Failed'
         ? 'text-red-700'
         : 'text-amber-700';
+
+  const authStatusText = effectiveDiag?.authStatusLabel ??
+    (statusLabel === 'Connected'
+      ? 'Authentication Connected'
+      : statusLabel === 'Authentication Failed'
+        ? 'API Request Failed'
+        : 'Configuration Missing');
+
+  const liveApiStatusText = effectiveDiag?.liveProductApisStatusLabel ??
+    (statusLabel === 'Not Configured'
+      ? 'Configuration Missing'
+      : statusLabel === 'Authentication Failed'
+        ? 'API Request Failed'
+        : 'Live Product APIs Disabled');
+
+  const liveApiTone =
+    liveApiStatusText === 'Live Product APIs Ready'
+      ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+      : liveApiStatusText === 'API Request Failed'
+        ? 'border-red-200 bg-red-50 text-red-800'
+        : 'border-amber-200 bg-amber-50 text-amber-900';
+
+  const authBadgeTone =
+    authStatusText === 'Authentication Connected'
+      ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+      : authStatusText === 'API Request Failed'
+        ? 'border-red-200 bg-red-50 text-red-800'
+        : 'border-amber-200 bg-amber-50 text-amber-900';
 
   const handleTestConnection = async () => {
     setTesting(true);
@@ -517,6 +626,11 @@ export function AdminCjPanel({
         : 'Authentication Failed';
 
       setLiveStatus(normalizedStatus);
+      if (typeof res.liveProductApisStatusLabel === 'string') {
+        const snap = res as CjLiveDiagnosticsSnapshot;
+        setServerDiag(snap);
+        onDiagnosticsUpdated?.(snap);
+      }
       setLastResult({
         status: normalizedStatus,
         message:
@@ -528,11 +642,11 @@ export function AdminCjPanel({
       });
 
       if (normalizedStatus === 'Connected') {
-        onNotify('CJdropshipping: Connected', 'success');
+        onNotify('Authentication Connected', 'success');
       } else if (normalizedStatus === 'Not Configured') {
-        onNotify('CJdropshipping: Not Configured', 'info');
+        onNotify('Configuration Missing: CJ_API_KEY not set', 'info');
       } else {
-        onNotify('CJdropshipping: Authentication Failed', 'error');
+        onNotify('API Request Failed: CJ authentication error', 'error');
       }
       await onChanged();
     } catch (err) {
@@ -547,8 +661,8 @@ export function AdminCjPanel({
         ? 'Not Configured'
         : 'Authentication Failed';
       const detail = looksMissingFn
-        ? 'CJ server auth endpoint is unavailable. Store CJ_API_KEY in server secrets before testing.'
-        : rawMsg;
+        ? 'Configuration Missing: CJ server auth endpoint is unavailable or CJ_API_KEY is not configured.'
+        : `API Request Failed: ${rawMsg}`;
 
       setLiveStatus(fallbackStatus);
       setLastResult({
@@ -556,9 +670,71 @@ export function AdminCjPanel({
         message: detail,
         checkedAtIso: new Date().toISOString(),
       });
-      onNotify(`CJdropshipping: ${fallbackStatus}`, fallbackStatus === 'Not Configured' ? 'info' : 'error');
+      onNotify(
+        fallbackStatus === 'Not Configured' ? 'Configuration Missing' : 'API Request Failed',
+        fallbackStatus === 'Not Configured' ? 'info' : 'error'
+      );
     } finally {
       setTesting(false);
+    }
+  };
+
+  const handleRunDiscoveryDiagnostic = async () => {
+    setDiagTesting(true);
+    try {
+      const idToken = await auth.currentUser?.getIdToken();
+      if (!idToken) {
+        throw new Error('Verified admin sign-in required.');
+      }
+      const clamped = clampDiagnosticDiscoveryLimit(diagLimit);
+      const res = await invokeCjBackend<CjDiagnosticDiscoveryResponse>({
+        functionName: 'cjRunDiscoveryDiagnosticAdmin',
+        functionData: {
+          limit: clamped,
+          ...(diagKeyword.trim() ? { keyWord: diagKeyword.trim() } : {}),
+        },
+        expressPath: '/api/cj/diagnostic/discovery-test',
+        expressMethod: 'POST',
+        expressBody: {
+          limit: clamped,
+          ...(diagKeyword.trim() ? { keyWord: diagKeyword.trim() } : {}),
+        },
+        idToken,
+      });
+
+      setDiagResult(res);
+      if (res.diagnostics) {
+        setServerDiag(res.diagnostics);
+        setLiveStatus(res.diagnostics.status);
+        onDiagnosticsUpdated?.(res.diagnostics);
+      }
+
+      if (res.ok) {
+        onNotify(
+          `Discovery Test Passed: ${res.products.length} real CJ product(s) fetched (0 imported)`,
+          'success'
+        );
+      } else {
+        onNotify(res.reason || 'Live discovery test blocked or failed', 'info');
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to run discovery diagnostic test.';
+      setDiagResult({
+        ok: false,
+        tested: false,
+        readOnly: true,
+        importedCount: 0,
+        publishedCount: 0,
+        limit: clampDiagnosticDiscoveryLimit(diagLimit),
+        testedAtIso: new Date().toISOString(),
+        sourceEndpoint: 'GET /api2.0/v1/product/listV2',
+        errorCode: 'API_REQUEST_FAILED',
+        reason: `API Request Failed: ${msg}`,
+        products: [],
+      });
+      onNotify(`API Request Failed: ${msg}`, 'error');
+    } finally {
+      setDiagTesting(false);
     }
   };
 
@@ -1285,6 +1461,7 @@ export function AdminCjPanel({
       inventoryHints: invHints,
       shippingHints: shipHints,
       existingVariantSellingPrices,
+      pricingRules,
     });
 
     if (!basePlan.ok) {
@@ -1361,6 +1538,7 @@ export function AdminCjPanel({
       inventoryHints: invHints,
       shippingHints: shipHints,
       existingVariantSellingPrices,
+      pricingRules,
     });
 
     const saved = await importCjProductBundleToFirestore(finalPlan, {
@@ -1368,6 +1546,13 @@ export function AdminCjPanel({
     });
 
     const allWarnings = [...bundle.warnings, ...finalPlan.warnings];
+    const costPreviewText =
+      finalPlan.pricingPreview?.fxRateValid &&
+      finalPlan.pricingPreview.supplierCostInr !== null
+        ? ` Supplier cost: ${formatUsd(finalPlan.pricingPreview.originalSupplierCostUsd)} → ${formatInrWithDecimals(finalPlan.pricingPreview.supplierCostInr)} (Landed ≈ ${formatInrWithDecimals(finalPlan.pricingPreview.landedCostInr)}).`
+        : !isValidExchangeRate(pricingRules.usdToInrRate)
+          ? ' Set a valid USD→INR rate in Pricing Rules before automatic INR pricing.'
+          : '';
     setImportFeedbackById((prev) => ({
       ...prev,
       [item.id]: {
@@ -1377,7 +1562,7 @@ export function AdminCjPanel({
         message:
           saved.status === 'ALREADY_IMPORTED'
             ? `Already imported (${saved.productId}).`
-            : `${updateExisting ? 'Refreshed' : 'Imported as DRAFT'} (${saved.variantsWritten} variant(s)). Set selling price in Products before publishing.`,
+            : `${updateExisting ? 'Refreshed' : 'Imported as DRAFT'} (${saved.variantsWritten} variant(s)).${costPreviewText} Set selling price in Products before publishing.`,
       },
     }));
 
@@ -1524,22 +1709,28 @@ export function AdminCjPanel({
 
   return (
     <div className="space-y-6">
-      {/* CJdropshipping Authentication Status Card */}
+      {/* CJdropshipping Authentication & Live API Diagnostics Card */}
       <section className="rounded-2xl border border-gray-200 bg-white p-5">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
               <h2 className="font-heading text-lg font-bold text-[#111827]">
                 CJdropshipping API V2.0
               </h2>
               <span
-                data-testid="cj-connection-status"
-                className={`text-xs font-bold ${statusTone}`}
+                data-testid="cj-auth-status-badge"
+                className={`rounded-md border px-2 py-0.5 text-[11px] font-bold ${authBadgeTone}`}
               >
-                {statusLabel}
+                {authStatusText}
+              </span>
+              <span
+                data-testid="cj-live-api-status-badge"
+                className={`rounded-md border px-2 py-0.5 text-[11px] font-bold ${liveApiTone}`}
+              >
+                {liveApiStatusText}
               </span>
             </div>
-            <p className="mt-1 text-xs leading-relaxed text-gray-600">
+            <p className="mt-1.5 text-xs leading-relaxed text-gray-600">
               Server-side authentication via SKART backend (or Firebase Cloud Functions) calling{' '}
               <code className="rounded bg-gray-100 px-1 py-0.5 font-mono text-[11px] text-gray-800">
                 POST /api2.0/v1/authentication/getAccessToken
@@ -1559,54 +1750,247 @@ export function AdminCjPanel({
           </button>
         </div>
 
-        {/* Auth Metadata */}
-        <div className="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-3">
+        {/* Configuration, Auth, Feature Flag & Endpoint Checklist */}
+        <div className="mt-5 grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
           <div className="rounded-xl border border-gray-100 bg-[#F9FAFB] p-3">
             <p className="text-[11px] font-semibold uppercase tracking-wide text-gray-500">
-              Connection Status
+              Authentication Status
             </p>
-            <p className={`mt-1 text-xs font-bold ${statusTone}`}>{statusLabel}</p>
-          </div>
-          <div className="rounded-xl border border-gray-100 bg-[#F9FAFB] p-3">
-            <p className="text-[11px] font-semibold uppercase tracking-wide text-gray-500">
-              Last Auth Check
-            </p>
-            <p className="mt-1 text-xs font-semibold text-[#111827]">
-              {formatTs(displayedCheckedAt)}
+            <p data-testid="cj-connection-status" className={`mt-1 text-xs font-bold ${statusTone}`}>
+              {authStatusText}
             </p>
           </div>
           <div className="rounded-xl border border-gray-100 bg-[#F9FAFB] p-3">
             <p className="text-[11px] font-semibold uppercase tracking-wide text-gray-500">
-              Server Token Expiry
+              Live Product APIs
+            </p>
+            <p className="mt-1 text-xs font-bold text-[#111827]">{liveApiStatusText}</p>
+          </div>
+          <div className="rounded-xl border border-gray-100 bg-[#F9FAFB] p-3">
+            <p className="text-[11px] font-semibold uppercase tracking-wide text-gray-500">
+              Server CJ_API_KEY &amp; Flag
             </p>
             <p className="mt-1 text-xs font-semibold text-[#111827]">
-              {formatTs(displayedExpiry)}
+              {effectiveDiag
+                ? effectiveDiag.hasCjApiKey
+                  ? `CJ_API_KEY Present · ${effectiveDiag.featureFlags.enableCjLiveProductApis ? 'Flag Enabled' : 'Flag Disabled'}`
+                  : 'CJ_API_KEY Missing on Server'
+                : 'Checking server env…'}
+            </p>
+          </div>
+          <div className="rounded-xl border border-gray-100 bg-[#F9FAFB] p-3">
+            <p className="text-[11px] font-semibold uppercase tracking-wide text-gray-500">
+              Last Check / Token Expiry
+            </p>
+            <p className="mt-1 text-xs font-semibold text-[#111827]">
+              {formatTs(displayedCheckedAt)} · {formatTs(displayedExpiry)}
             </p>
           </div>
         </div>
 
-        {/* Latest Test Result */}
-        {lastResult && (
+        {/* Latest Status / Diagnostic Explanation */}
+        {(lastResult || effectiveDiag?.reason) && (
           <div
-            role={lastResult.status === 'Authentication Failed' ? 'alert' : 'status'}
+            role={
+              authStatusText === 'API Request Failed' || liveApiStatusText === 'API Request Failed'
+                ? 'alert'
+                : 'status'
+            }
             className={`mt-4 flex items-start gap-2 rounded-xl border p-3 text-xs ${
-              lastResult.status === 'Connected'
+              liveApiStatusText === 'Live Product APIs Ready' &&
+              authStatusText === 'Authentication Connected'
                 ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
-                : lastResult.status === 'Not Configured'
-                  ? 'border-amber-200 bg-amber-50 text-amber-950'
-                  : 'border-red-200 bg-red-50 text-red-800'
+                : authStatusText === 'API Request Failed' ||
+                    liveApiStatusText === 'API Request Failed'
+                  ? 'border-red-200 bg-red-50 text-red-800'
+                  : 'border-amber-200 bg-amber-50 text-amber-950'
             }`}
           >
-            {lastResult.status === 'Connected' ? (
+            {liveApiStatusText === 'Live Product APIs Ready' &&
+            authStatusText === 'Authentication Connected' ? (
               <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
             ) : (
               <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
             )}
             <span>
-              <strong>{lastResult.status}:</strong> {lastResult.message}
+              <strong>
+                {authStatusText} · {liveApiStatusText}:
+              </strong>{' '}
+              {lastResult?.message || effectiveDiag?.reason}
             </span>
           </div>
         )}
+
+        {/* Endpoint Configuration Audit */}
+        <div className="mt-4 rounded-xl border border-gray-200 bg-[#F9FAFB] p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-xs font-bold uppercase tracking-wide text-[#111827]">
+              Configured CJ Product Endpoints (Listing · Details · Variants · Inventory)
+            </h3>
+            <span className="text-[11px] font-medium text-gray-500">
+              Admin authentication required on all routes
+            </span>
+          </div>
+          <div className="mt-3 grid grid-cols-1 gap-2 md:grid-cols-2">
+            {(effectiveDiag?.endpointsConfigured ??
+              CJ_REQUIRED_LIVE_ENDPOINTS.map((ep) => ({
+                ...ep,
+                configured: true,
+                ready: false,
+              }))
+            ).map((ep) => (
+              <div
+                key={ep.key}
+                className="flex items-center justify-between gap-2 rounded-lg border border-gray-200 bg-white px-3 py-2 text-xs"
+              >
+                <div className="min-w-0">
+                  <p className="font-semibold text-[#111827]">{ep.label}</p>
+                  <p className="truncate font-mono text-[10px] text-gray-500">
+                    {ep.cjEndpoint} → {ep.backendRoute}
+                  </p>
+                </div>
+                <span
+                  className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-bold ${
+                    ep.ready
+                      ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+                      : effectiveDiag?.hasCjApiKey === false
+                        ? 'border-amber-200 bg-amber-50 text-amber-800'
+                        : 'border-gray-200 bg-gray-100 text-gray-700'
+                  }`}
+                >
+                  {ep.ready
+                    ? 'Ready'
+                    : effectiveDiag?.hasCjApiKey === false
+                      ? 'Missing Key'
+                      : 'Configured'}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+
+        {/* Safe Live Product Discovery Test (Max 5 Real CJ Products, NO Import/Publish) */}
+        <div className="mt-4 rounded-xl border border-[#DDD6FE] bg-[#F5F3FF]/60 p-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2">
+                <PackageSearch className="h-4 w-4 text-[#7C3AED]" aria-hidden="true" />
+                <h3 className="font-heading text-sm font-bold text-[#111827]">
+                  Safe Live Product Discovery Test (Max 5 Products)
+                </h3>
+              </div>
+              <p className="mt-1 text-xs leading-relaxed text-gray-700">
+                Verifies end-to-end server auth and live{' '}
+                <code className="rounded bg-white px-1 py-0.5 font-mono text-[11px]">
+                  GET /api2.0/v1/product/listV2
+                </code>{' '}
+                by fetching up to 5 real CJ products. Strictly read-only —{' '}
+                <strong>never imports or publishes products</strong> and never fabricates data.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="text"
+                value={diagKeyword}
+                onChange={(e) => setDiagKeyword(e.target.value)}
+                placeholder="Optional keyword (e.g. watch)"
+                aria-label="Diagnostic keyword filter"
+                className="w-44 rounded-lg border border-gray-300 bg-white px-2.5 py-1.5 text-xs text-[#111827]"
+              />
+              <select
+                aria-label="Max products to fetch in discovery test"
+                value={diagLimit}
+                onChange={(e) => setDiagLimit(e.target.value)}
+                className="rounded-lg border border-gray-300 bg-white px-2 py-1.5 text-xs font-semibold text-[#111827]"
+              >
+                <option value="1">1 item</option>
+                <option value="3">3 items</option>
+                <option value="5">5 items (max)</option>
+              </select>
+              <button
+                type="button"
+                disabled={diagTesting}
+                onClick={() => void handleRunDiscoveryDiagnostic()}
+                data-testid="run-discovery-diagnostic-btn"
+                className="inline-flex items-center gap-1.5 rounded-lg bg-[#111827] px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-[#7C3AED] disabled:opacity-60"
+              >
+                <RefreshCw
+                  className={`h-3.5 w-3.5 ${diagTesting ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                <span>{diagTesting ? 'Testing Live Discovery…' : 'Run Live Discovery Test'}</span>
+              </button>
+            </div>
+          </div>
+
+          {diagResult && (
+            <div className="mt-4 space-y-3">
+              <div
+                role={diagResult.ok ? 'status' : 'alert'}
+                className={`rounded-lg border px-3 py-2 text-xs ${
+                  diagResult.ok
+                    ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                    : diagResult.errorCode === 'NOT_CONFIGURED' ||
+                        diagResult.errorCode === 'LIVE_APIS_DISABLED'
+                      ? 'border-amber-200 bg-amber-50 text-amber-950'
+                      : 'border-red-200 bg-red-50 text-red-800'
+                }`}
+              >
+                <p className="font-semibold">{diagResult.reason}</p>
+                <p className="mt-1 text-[11px] opacity-80">
+                  Imported: {diagResult.importedCount} · Published: {diagResult.publishedCount} ·
+                  Read-only: {String(diagResult.readOnly)} · Checked {formatTs(diagResult.testedAtIso)}
+                </p>
+              </div>
+
+              {diagResult.ok && diagResult.products.length > 0 && (
+                <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2 lg:grid-cols-3">
+                  {diagResult.products.map((prod) => (
+                    <div
+                      key={prod.id}
+                      className="flex gap-2.5 rounded-lg border border-gray-200 bg-white p-2.5 text-xs"
+                    >
+                      <div className="h-14 w-14 shrink-0 overflow-hidden rounded border border-gray-200 bg-gray-50">
+                        {prod.bigImage ? (
+                          <img
+                            src={prod.bigImage}
+                            alt={prod.nameEn}
+                            className="h-full w-full object-cover"
+                          />
+                        ) : (
+                          <div className="flex h-full w-full items-center justify-center text-gray-400">
+                            <ImageOff className="h-4 w-4" aria-hidden="true" />
+                          </div>
+                        )}
+                      </div>
+                      <div className="min-w-0 flex-1">
+                        <p className="line-clamp-2 font-semibold text-[#111827]">{prod.nameEn}</p>
+                        <p className="mt-0.5 truncate font-mono text-[10px] text-gray-500">
+                          CJ ID: {prod.id} · SKU: {prod.sku || '—'}
+                        </p>
+                        {(() => {
+                          const usdCost = parseCjUsdPrice(prod.sellPrice);
+                          const conv =
+                            usdCost !== null
+                              ? convertAmountToInr(usdCost, prod.currency || 'USD', pricingRules.usdToInrRate)
+                              : null;
+                          return (
+                            <p className="mt-0.5 text-[11px] font-semibold text-emerald-700 tabular-nums">
+                              {usdCost !== null ? formatUsd(usdCost) : prod.sellPrice ? `${prod.currency} ${prod.sellPrice}` : 'Price n/a'}
+                              {conv?.ok && conv.inrAmount !== null ? ` (${formatInrWithDecimals(conv.inrAmount)})` : conv && !conv.ok ? ' · FX req.' : ''}
+                              {' · '}
+                              <span className="text-gray-600 font-normal">Read-only preview</span>
+                            </p>
+                          );
+                        })()}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
       </section>
 
       {/* Phase 5A / 5B Notice + India COD Policy */}
@@ -2085,11 +2469,49 @@ export function AdminCjPanel({
                           Category: {categoryLabel}
                         </p>
                         <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px]">
-                          <span className="font-semibold text-[#111827] tabular-nums">
-                            {item.sellPrice !== null
-                              ? `${item.currency ?? 'USD*'} ${item.sellPrice}`
-                              : 'Price not provided'}
-                          </span>
+                          {(() => {
+                            const usdCost = parseCjUsdPrice(item.sellPrice);
+                            const conv =
+                              usdCost !== null
+                                ? convertAmountToInr(usdCost, item.currency ?? 'USD', pricingRules.usdToInrRate)
+                                : null;
+                            const mappedSkart =
+                              importedRec?.categoryId ||
+                              (item.categoryId ? savedMappingByExtId.get(item.categoryId)?.mappedSkartCategoryId : undefined);
+                            const estRule =
+                              usdCost !== null && isValidExchangeRate(pricingRules.usdToInrRate)
+                                ? calculateRuleBasedPrice({
+                                    supplierCostUsd: usdCost,
+                                    categoryId: mappedSkart,
+                                    productId: importedRec?.productId,
+                                    existingSellingPrice: importedRec?.sellingPrice,
+                                    existingCompareAtPrice: importedRec?.compareAtPrice,
+                                    rules: pricingRules,
+                                  })
+                                : null;
+                            return (
+                              <span className="font-semibold text-[#111827] tabular-nums">
+                                {usdCost !== null
+                                  ? formatUsd(usdCost)
+                                  : item.sellPrice !== null
+                                    ? `${item.currency ?? 'USD*'} ${item.sellPrice}`
+                                    : 'Price not provided'}
+                                {conv?.ok && conv.inrAmount !== null && (
+                                  <span className="ml-1 text-emerald-700">
+                                    → {formatInrWithDecimals(conv.inrAmount)}
+                                  </span>
+                                )}
+                                {conv && !conv.ok && (
+                                  <span className="ml-1 text-red-700">(Set FX rate)</span>
+                                )}
+                                {estRule?.valid && estRule.landedCostInr !== null && (
+                                  <span className="ml-1 font-normal text-gray-600">
+                                    · Landed ₹{Math.ceil(estRule.landedCostInr)} · Sug. ₹{estRule.sellingPrice}
+                                  </span>
+                                )}
+                              </span>
+                            );
+                          })()}
                           <span className="text-gray-600 tabular-nums">
                             Variants:{' '}
                             {importedVariantCount > 0
@@ -3110,9 +3532,27 @@ export function AdminCjPanel({
                           {opt.logisticsName}
                         </td>
                         <td className="px-3 py-2 text-right font-semibold tabular-nums text-[#111827]">
-                          {opt.shippingCost !== null
-                            ? `${opt.currency} ${opt.shippingCost.toFixed(2)}`
-                            : '—'}
+                          {opt.shippingCost !== null ? (
+                            (() => {
+                              const conv = convertAmountToInr(
+                                opt.shippingCost,
+                                opt.currency || 'USD',
+                                pricingRules.usdToInrRate
+                              );
+                              return (
+                                <div>
+                                  <span>{`${opt.currency} ${opt.shippingCost.toFixed(2)}`}</span>
+                                  <p className="text-[10px] font-medium text-emerald-700">
+                                    {conv.ok && conv.inrAmount !== null
+                                      ? formatInrWithDecimals(conv.inrAmount)
+                                      : 'Set USD→INR rate'}
+                                  </p>
+                                </div>
+                              );
+                            })()
+                          ) : (
+                            '—'
+                          )}
                         </td>
                         <td className="px-3 py-2 text-gray-600">
                           {opt.estimatedDelivery || 'Not provided'}
@@ -3207,9 +3647,27 @@ export function AdminCjPanel({
                     </td>
                     <td className="px-4 py-2.5 text-[#111827]">{q.logisticsName || '—'}</td>
                     <td className="px-4 py-2.5 text-right font-semibold tabular-nums text-[#111827]">
-                      {q.shippingCost !== null
-                        ? `${q.currency || 'USD'} ${q.shippingCost.toFixed(2)}`
-                        : '—'}
+                      {q.shippingCost !== null ? (
+                        (() => {
+                          const conv = convertAmountToInr(
+                            q.shippingCost,
+                            q.currency || 'USD',
+                            pricingRules.usdToInrRate
+                          );
+                          return (
+                            <div>
+                              <span>{`${q.currency || 'USD'} ${q.shippingCost.toFixed(2)}`}</span>
+                              <p className="text-[10px] font-medium text-emerald-700">
+                                {conv.ok && conv.inrAmount !== null
+                                  ? formatInrWithDecimals(conv.inrAmount)
+                                  : 'Set USD→INR rate'}
+                              </p>
+                            </div>
+                          );
+                        })()
+                      ) : (
+                        '—'
+                      )}
                     </td>
                     <td className="px-4 py-2.5 text-gray-600">
                       {q.estimatedDelivery || 'Not provided'}
@@ -3533,12 +3991,26 @@ export function AdminCjPanel({
                   ['English Name', detailData?.productNameEn ?? previewProduct.nameEn],
                   ['Product SKU', detailData?.productSku ?? (previewProduct.sku || 'Not provided')],
                   [
-                    'CJ Price',
+                    'CJ Price (USD)',
                     detailData?.sellPriceUsd !== null && detailData?.sellPriceUsd !== undefined
-                      ? `${detailData.currency ?? 'USD*'} ${detailData.sellPriceUsd}`
+                      ? formatUsd(detailData.sellPriceUsd)
                       : previewProduct.sellPrice !== null
                         ? `${previewProduct.currency ?? 'USD*'} ${previewProduct.sellPrice}`
                         : 'Not provided',
+                  ],
+                  [
+                    'Converted Cost (INR)',
+                    (() => {
+                      const usd =
+                        detailData?.sellPriceUsd !== null && detailData?.sellPriceUsd !== undefined
+                          ? detailData.sellPriceUsd
+                          : parseCjUsdPrice(previewProduct.sellPrice);
+                      if (usd === null) return 'Not provided';
+                      const conv = convertUsdToInr(usd, pricingRules.usdToInrRate);
+                      return conv.ok && conv.inrAmount !== null
+                        ? `${formatInrWithDecimals(conv.inrAmount)} (@ ₹${pricingRules.usdToInrRate})`
+                        : 'FX rate missing/invalid';
+                    })(),
                   ],
                   ['Currency', detailData?.currency ?? previewProduct.currency ?? 'Not provided (null)'],
                   ['Category ID', detailData?.categoryId ?? previewProduct.categoryId ?? 'Not provided'],
@@ -3579,6 +4051,115 @@ export function AdminCjPanel({
                 ))}
               </dl>
             </div>
+
+            {(() => {
+              const usd =
+                detailData?.sellPriceUsd !== null && detailData?.sellPriceUsd !== undefined
+                  ? detailData.sellPriceUsd
+                  : parseCjUsdPrice(previewProduct.sellPrice);
+              if (usd === null) return null;
+              const mappedCat =
+                detailData?.skartImportDraft.mappedSkartCategoryId ||
+                (previewProduct.categoryId
+                  ? savedMappingByExtId.get(previewProduct.categoryId)?.mappedSkartCategoryId
+                  : undefined);
+              const existingProd = importedProductByCjId.get(previewProduct.id);
+              const effRule = resolveEffectiveCategoryRule(pricingRules, mappedCat).rule;
+              const previewRulePrice = calculateRuleBasedPrice({
+                supplierCostUsd: usd,
+                categoryId: mappedCat,
+                productId: existingProd?.productId,
+                existingSellingPrice: existingProd?.sellingPrice,
+                existingCompareAtPrice: existingProd?.compareAtPrice,
+                rules: pricingRules,
+              });
+              const effectiveSellInr =
+                existingProd && existingProd.sellingPrice > 0
+                  ? existingProd.sellingPrice
+                  : previewRulePrice.sellingPrice;
+              const landed = computeLandedPricingBreakdown({
+                supplierCost: usd,
+                supplierCurrency: 'USD',
+                usdToInrRate: pricingRules.usdToInrRate,
+                shippingCostInr: effRule.shippingCostInr,
+                otherCostsInr: effRule.otherCostsInr,
+                sellingPriceInr: effectiveSellInr,
+              });
+              return (
+                <div className="mt-4 rounded-xl border border-purple-200 bg-[#F5F3FF]/60 p-3 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-bold text-[#111827]">
+                      USD → INR Landed Cost &amp; Profit Preview
+                    </span>
+                    <span className="text-[11px] text-gray-600">
+                      {landed.fxRateValid
+                        ? `Rate: 1 USD = ₹${pricingRules.usdToInrRate}`
+                        : 'Automatic pricing blocked: configure valid USD → INR rate'}
+                    </span>
+                  </div>
+                  {landed.fxRateValid ? (
+                    <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4 lg:grid-cols-7">
+                      <div>
+                        <p className="text-[10px] uppercase text-gray-500">Orig. Cost (USD)</p>
+                        <p className="tabular-nums font-semibold text-[#111827]">{formatUsd(usd)}</p>
+                      </div>
+                      <div>
+                        <p className="text-[10px] uppercase text-gray-500">Converted (INR)</p>
+                        <p className="tabular-nums font-semibold text-[#111827]">
+                          {formatInrWithDecimals(landed.convertedSupplierCostInr)}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-[10px] uppercase text-gray-500">Shipping (INR)</p>
+                        <p className="tabular-nums font-medium text-gray-700">
+                          {formatInrWithDecimals(landed.shippingCostInr)}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-[10px] uppercase text-gray-500">Other (INR)</p>
+                        <p className="tabular-nums font-medium text-gray-700">
+                          {formatInrWithDecimals(landed.otherCostsInr)}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-[10px] uppercase text-gray-500">Total Landed</p>
+                        <p className="tabular-nums font-bold text-[#111827]">
+                          {formatInrWithDecimals(landed.totalLandedCostInr)}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-[10px] uppercase text-gray-500">
+                          {existingProd && existingProd.sellingPrice > 0 ? 'Selling (INR)' : 'Rule Selling'}
+                        </p>
+                        <p className="tabular-nums font-bold text-[#7C3AED]">
+                          {effectiveSellInr > 0 ? `₹${effectiveSellInr.toLocaleString('en-IN')}` : 'Unset'}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-[10px] uppercase text-gray-500">Est. Gross Profit</p>
+                        <p
+                          className={`tabular-nums font-bold ${
+                            landed.estimatedGrossProfitInr !== null && landed.estimatedGrossProfitInr > 0
+                              ? 'text-emerald-700'
+                              : 'text-red-700'
+                          }`}
+                        >
+                          {landed.estimatedGrossProfitInr !== null
+                            ? `${formatInrWithDecimals(landed.estimatedGrossProfitInr)}${
+                                landed.grossMarginPct !== null ? ` (${landed.grossMarginPct}%)` : ''
+                              }`
+                            : '—'}
+                        </p>
+                      </div>
+                    </div>
+                  ) : (
+                    <p className="mt-1.5 text-[11px] font-medium text-red-700">
+                      {landed.blockReason || 'Invalid USD → INR exchange rate.'}
+                    </p>
+                  )}
+                </div>
+              );
+            })()}
 
             {detailMeta && (
               <p className="mt-3 text-[11px] text-gray-500">
@@ -3700,96 +4281,153 @@ export function AdminCjPanel({
                         <th className="px-3 py-2">Options</th>
                         <th className="px-3 py-2">Weight</th>
                         <th className="px-3 py-2">L × W × H</th>
-                        <th className="px-3 py-2">Sell (USD)</th>
-                        <th className="px-3 py-2">Suggested (USD)</th>
+                        <th className="px-3 py-2">Cost (USD / INR)</th>
+                        <th className="px-3 py-2">Landed / Rule (INR)</th>
+                        <th className="px-3 py-2">CJ Sug. (USD / INR)</th>
                         <th className="px-3 py-2 text-right">Stock</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-gray-100">
-                      {variantsList.map((v) => (
-                        <tr key={v.vid}>
-                          <td className="px-3 py-2">
-                            <div className="flex items-center gap-2">
-                              <div className="h-9 w-9 shrink-0 overflow-hidden rounded border border-gray-200 bg-gray-50">
-                                {v.variantImage ? (
-                                  <img
-                                    src={v.variantImage}
-                                    alt={v.variantNameEn || v.variantSku || v.vid}
-                                    loading="lazy"
-                                    className="h-full w-full object-cover"
-                                  />
-                                ) : (
-                                  <div className="flex h-full w-full items-center justify-center text-gray-400">
-                                    <ImageOff className="h-3.5 w-3.5" aria-hidden="true" />
-                                  </div>
-                                )}
+                      {variantsList.map((v) => {
+                        const mappedCat =
+                          detailData?.skartImportDraft.mappedSkartCategoryId ||
+                          (previewProduct?.categoryId
+                            ? savedMappingByExtId.get(previewProduct.categoryId)?.mappedSkartCategoryId
+                            : undefined);
+                        const vBreak = calculateVariantPricingBreakdown({
+                          supplierCost: v.variantSellPriceUsd ?? 0,
+                          currency: 'USD',
+                          categoryId: mappedCat,
+                          rules: pricingRules,
+                        });
+                        const sugConv =
+                          v.variantSugSellPriceUsd !== null
+                            ? convertUsdToInr(v.variantSugSellPriceUsd, pricingRules.usdToInrRate)
+                            : null;
+                        return (
+                          <tr key={v.vid}>
+                            <td className="px-3 py-2">
+                              <div className="flex items-center gap-2">
+                                <div className="h-9 w-9 shrink-0 overflow-hidden rounded border border-gray-200 bg-gray-50">
+                                  {v.variantImage ? (
+                                    <img
+                                      src={v.variantImage}
+                                      alt={v.variantNameEn || v.variantSku || v.vid}
+                                      loading="lazy"
+                                      className="h-full w-full object-cover"
+                                    />
+                                  ) : (
+                                    <div className="flex h-full w-full items-center justify-center text-gray-400">
+                                      <ImageOff className="h-3.5 w-3.5" aria-hidden="true" />
+                                    </div>
+                                  )}
+                                </div>
+                                <span className="max-w-[150px] truncate font-medium text-[#111827]" title={v.variantNameEn || v.variantName || '—'}>
+                                  {v.variantNameEn || v.variantName || '—'}
+                                </span>
                               </div>
-                              <span className="max-w-[150px] truncate font-medium text-[#111827]" title={v.variantNameEn || v.variantName || '—'}>
-                                {v.variantNameEn || v.variantName || '—'}
-                              </span>
-                            </div>
-                          </td>
-                          <td className="px-3 py-2 font-mono text-[10px] text-gray-600">
-                            <div>VID: {v.vid}</div>
-                            <div>SKU: {v.variantSku ?? '—'}</div>
-                            <div>Bar: {v.barcode ?? '—'}</div>
-                          </td>
-                          <td className="px-3 py-2 text-gray-700">
-                            {v.options.length > 0 ? v.options.join(' / ') : (v.variantKey ?? '—')}
-                          </td>
-                          <td className="px-3 py-2 tabular-nums text-gray-700">
-                            {v.variantWeight !== null ? `${v.variantWeight}` : '—'}
-                          </td>
-                          <td className="px-3 py-2 tabular-nums text-gray-700">{formatDims(v)}</td>
-                          <td className="px-3 py-2 font-semibold tabular-nums text-[#111827]">
-                            {v.variantSellPriceUsd !== null ? `$${v.variantSellPriceUsd.toFixed(2)}` : '—'}
-                          </td>
-                          <td className="px-3 py-2 tabular-nums text-gray-600">
-                            {v.variantSugSellPriceUsd !== null ? `$${v.variantSugSellPriceUsd.toFixed(2)}` : '—'}
-                          </td>
-                          <td className="px-3 py-2 text-right">
-                            <div className="flex flex-wrap justify-end gap-1">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  const pid = previewProduct?.id ?? v.pid ?? null;
-                                  setPreviewProduct(null);
-                                  void handleCheckInventory('by_vid', v.vid, {
-                                    productId: pid,
-                                    sku: v.variantSku,
-                                    scrollToPanel: true,
-                                  });
-                                }}
-                                className="inline-flex items-center gap-1 rounded-md border border-emerald-300 bg-emerald-50 px-2 py-1 text-[10px] font-semibold text-emerald-800 hover:bg-emerald-100"
-                              >
-                                <Boxes className="h-3 w-3" aria-hidden="true" />
-                                <span>Check Stock</span>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  const pid = previewProduct?.id ?? v.pid ?? '';
-                                  setShipProductId(pid);
-                                  setShipVariantId(v.vid);
-                                  setShipSku(v.variantSku || '');
-                                  setShipWeightG(v.variantWeight !== null ? String(v.variantWeight) : '');
-                                  setPreviewProduct(null);
-                                  setTimeout(() => {
-                                    document.getElementById('cj-india-shipping-panel')?.scrollIntoView({
-                                      behavior: 'smooth',
-                                      block: 'start',
+                            </td>
+                            <td className="px-3 py-2 font-mono text-[10px] text-gray-600">
+                              <div>VID: {v.vid}</div>
+                              <div>SKU: {v.variantSku ?? '—'}</div>
+                              <div>Bar: {v.barcode ?? '—'}</div>
+                            </td>
+                            <td className="px-3 py-2 text-gray-700">
+                              {v.options.length > 0 ? v.options.join(' / ') : (v.variantKey ?? '—')}
+                            </td>
+                            <td className="px-3 py-2 tabular-nums text-gray-700">
+                              {v.variantWeight !== null ? `${v.variantWeight}` : '—'}
+                            </td>
+                            <td className="px-3 py-2 tabular-nums text-gray-700">{formatDims(v)}</td>
+                            <td className="px-3 py-2 font-semibold tabular-nums text-[#111827]">
+                              {v.variantSellPriceUsd !== null ? (
+                                <div>
+                                  <span>{formatUsd(v.variantSellPriceUsd)}</span>
+                                  <p className="text-[10px] font-medium text-emerald-700">
+                                    {vBreak.fxRateValid && vBreak.convertedSupplierCostInr !== null
+                                      ? formatInrWithDecimals(vBreak.convertedSupplierCostInr)
+                                      : 'Set FX rate'}
+                                  </p>
+                                </div>
+                              ) : (
+                                '—'
+                              )}
+                            </td>
+                            <td className="px-3 py-2 tabular-nums text-gray-700">
+                              {vBreak.fxRateValid && vBreak.totalLandedCostInr !== null ? (
+                                <div>
+                                  <span className="font-semibold text-[#111827]">
+                                    Landed {formatInrWithDecimals(vBreak.totalLandedCostInr)}
+                                  </span>
+                                  <p className="text-[10px] text-[#7C3AED]">
+                                    Sug. ₹{vBreak.effectiveSellingPriceInr}
+                                    {vBreak.estimatedGrossProfitInr !== null
+                                      ? ` · Profit ${formatInrWithDecimals(vBreak.estimatedGrossProfitInr)}`
+                                      : ''}
+                                  </p>
+                                </div>
+                              ) : (
+                                <span className="text-[10px] text-red-700">FX rate req.</span>
+                              )}
+                            </td>
+                            <td className="px-3 py-2 tabular-nums text-gray-600">
+                              {v.variantSugSellPriceUsd !== null ? (
+                                <div>
+                                  <span>{formatUsd(v.variantSugSellPriceUsd)}</span>
+                                  <p className="text-[10px] text-gray-500">
+                                    {sugConv?.ok && sugConv.inrAmount !== null
+                                      ? formatInrWithDecimals(sugConv.inrAmount)
+                                      : 'FX req.'}
+                                  </p>
+                                </div>
+                              ) : (
+                                '—'
+                              )}
+                            </td>
+                            <td className="px-3 py-2 text-right">
+                              <div className="flex flex-wrap justify-end gap-1">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const pid = previewProduct?.id ?? v.pid ?? null;
+                                    setPreviewProduct(null);
+                                    void handleCheckInventory('by_vid', v.vid, {
+                                      productId: pid,
+                                      sku: v.variantSku,
+                                      scrollToPanel: true,
                                     });
-                                  }, 80);
-                                }}
-                                className="inline-flex items-center gap-1 rounded-md border border-violet-300 bg-violet-50 px-2 py-1 text-[10px] font-semibold text-violet-800 hover:bg-violet-100"
-                              >
-                                <Globe className="h-3 w-3" aria-hidden="true" />
-                                <span>Test IN Ship</span>
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      ))}
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-md border border-emerald-300 bg-emerald-50 px-2 py-1 text-[10px] font-semibold text-emerald-800 hover:bg-emerald-100"
+                                >
+                                  <Boxes className="h-3 w-3" aria-hidden="true" />
+                                  <span>Check Stock</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const pid = previewProduct?.id ?? v.pid ?? '';
+                                    setShipProductId(pid);
+                                    setShipVariantId(v.vid);
+                                    setShipSku(v.variantSku || '');
+                                    setShipWeightG(v.variantWeight !== null ? String(v.variantWeight) : '');
+                                    setPreviewProduct(null);
+                                    setTimeout(() => {
+                                      document.getElementById('cj-india-shipping-panel')?.scrollIntoView({
+                                        behavior: 'smooth',
+                                        block: 'start',
+                                      });
+                                    }, 80);
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-md border border-violet-300 bg-violet-50 px-2 py-1 text-[10px] font-semibold text-violet-800 hover:bg-violet-100"
+                                >
+                                  <Globe className="h-3 w-3" aria-hidden="true" />
+                                  <span>Test IN Ship</span>
+                                </button>
+                              </div>
+                            </td>
+                          </tr>
+                        );
+                      })}
                     </tbody>
                   </table>
                 </div>

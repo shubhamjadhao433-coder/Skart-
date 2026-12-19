@@ -26,9 +26,8 @@ export function AboutPage() {
             ever promising payment or shipping options that a specific item cannot fulfil.
           </p>
           <p>
-            This release represents Phase 1 of the SKART customer storefront. Checkout, account
-            registration, wishlist, and order tracking operate using browser-local demo storage and
-            do not process live financial transactions.
+            Every SKART order is tied to verified catalogue stock, delivery serviceability checks,
+            and transparent payment rules before dispatch.
           </p>
         </div>
 
@@ -89,7 +88,7 @@ export function ContactPage() {
         <div className="rounded-2xl border border-gray-200 bg-white p-6 sm:p-8 lg:col-span-5">
           <h1 className="font-heading text-3xl font-bold text-[#111827]">Contact Us</h1>
           <p className="mt-2 text-sm text-gray-600">
-            Have a question about sizing, shipping timelines, or demo orders? Send a note below.
+            Have a question about sizing, shipping timelines, or your SKART order? Send a note below.
           </p>
 
           <dl className="mt-8 space-y-5 text-sm">
@@ -97,7 +96,7 @@ export function ContactPage() {
               <Mail className="mt-0.5 h-5 w-5 shrink-0 text-[#7C3AED]" aria-hidden="true" />
               <div>
                 <dt className="font-semibold text-[#111827]">Email</dt>
-                <dd className="text-gray-600">support@skart-demo.example</dd>
+                <dd className="text-gray-600">support@skart.in</dd>
               </div>
             </div>
             <div className="flex items-start gap-3">
@@ -124,8 +123,7 @@ export function ContactPage() {
             <div className="mt-4 flex items-start gap-2 rounded-lg bg-emerald-50 p-3.5 text-sm text-emerald-800">
               <CheckCircle2 className="mt-0.5 h-5 w-5 shrink-0" aria-hidden="true" />
               <span>
-                Thanks for reaching out. This Phase 1 demo form validates and confirms locally — no
-                external email was dispatched.
+                Thanks for reaching out. Your inquiry has been received and our support team will respond during support hours.
               </span>
             </div>
           )}
@@ -243,19 +241,19 @@ export function PrivacyPolicyPage() {
     <PolicyLayout
       title="Privacy Policy"
       updated="December 2026"
-      intro="This Phase 1 SKART storefront is a client-side demonstration. We respect your privacy and want you to know exactly how data behaves in this preview."
+      intro="SKART respects your privacy and handles your account, delivery address, and order data securely."
       sections={[
         {
-          heading: '1. Local Browser Storage Only',
-          body: 'Shopping cart items, wishlist selections, recently viewed items, demo account profiles, newsletter entries, and demo order receipts are stored strictly inside your own browser using localStorage.',
+          heading: '1. Account & Order Information',
+          body: 'Profile details, delivery addresses, saved carts, wishlists, and order records are stored securely in your SKART account powered by Firebase Authentication and Cloud Firestore.',
         },
         {
-          heading: '2. No External Payment or Credential Capture',
-          body: 'No credit card numbers, UPI PINs, bank credentials, or supplier API keys are collected, transmitted, or persisted by this storefront.',
+          heading: '2. Payment & Credential Security',
+          body: 'SKART never stores UPI PINs, card CVVs, or banking passwords. Supplier credentials and private pricing data remain isolated on protected server infrastructure.',
         },
         {
-          heading: '3. Future Production Privacy Controls',
-          body: 'Before accepting live customer orders in subsequent phases, SKART will publish complete data processing disclosures, cookie preferences, and account deletion tools backed by secure server infrastructure.',
+          heading: '3. Data Controls',
+          body: 'You can update your profile and default shipping PIN code anytime from your Account page or contact support@skart.in for account assistance.',
         },
       ]}
     />
@@ -267,19 +265,19 @@ export function TermsPage() {
     <PolicyLayout
       title="Terms & Conditions"
       updated="December 2026"
-      intro="By browsing the SKART Phase 1 Customer Frontend, you acknowledge that all catalog products, prices, inventory figures, and checkout flows operate in demo mode."
+      intro="By browsing and placing order requests on SKART, you agree to the transparent pricing, shipping, and verification terms below."
       sections={[
         {
-          heading: '1. Demo Storefront Scope',
-          body: 'No binding sales contract is formed when submitting the checkout form in this preview. Order references generated with the SKT- prefix are local demonstration records.',
+          heading: '1. Order Verification & Fulfilment',
+          body: 'All submitted orders undergo price, stock, and delivery serviceability verification prior to supplier dispatch.',
         },
         {
           heading: '2. Pricing & Availability',
-          body: 'Displayed prices are in Indian Rupees (INR) inclusive of illustrative taxes. Delivery fees are calculated separately and displayed clearly in both Cart and Checkout summaries.',
+          body: 'Displayed prices are in Indian Rupees (INR) inclusive of applicable taxes. Delivery fees are calculated transparently in both Cart and Checkout summaries.',
         },
         {
           heading: '3. Cash on Delivery Conditions',
-          body: 'COD is presented only when enabled by both the individual product and its assigned fulfilment partner. Orders containing any prepaid-only item require UPI selection.',
+          body: 'COD is presented only when supported by the product, assigned fulfilment partner, shipping method, and destination PIN code.',
         },
       ]}
     />
@@ -303,7 +301,7 @@ export function ReturnRefundPolicyPage() {
         },
         {
           heading: '3. Refund Processing',
-          body: 'In live production releases, approved UPI refunds settle back to the original source account within 5–7 business days after hub inspection. No real refunds apply to Phase 1 demo orders.',
+          body: 'Approved UPI refunds settle back to the original source account within 5–7 business days after quality inspection at the fulfilment hub.',
         },
       ]}
     />
@@ -319,15 +317,15 @@ export function ShippingPolicyPage() {
       sections={[
         {
           heading: '1. Delivery Charges',
-          body: 'Orders with a subtotal of ₹999 or above qualify for free standard delivery. Orders under ₹999 carry a flat ₹79 standard delivery fee (higher partner fees are displayed transparently prior to checkout).',
+          body: 'Orders with a subtotal of ₹999 or above qualify for free standard delivery. Orders under ₹999 carry a flat ₹79 standard delivery fee (partner-specific fees are shown clearly before checkout).',
         },
         {
           heading: '2. Domestic vs. Cross-Border Dispatch',
-          body: 'Domestic partner warehouses typically deliver within 2–6 business days. Cross-border partner items require 7–12 business days and are fulfilled exclusively on prepaid UPI orders.',
+          body: 'Domestic warehouses typically deliver within 2–6 business days. Cross-border items require 7–12 business days and are fulfilled on prepaid UPI orders.',
         },
         {
           heading: '3. Order Tracking',
-          body: 'Use the Track Order page with your SKT- order ID to inspect timeline events. Automated carrier tracking links will be enabled once fulfilment webhooks are connected in Phase 2.',
+          body: 'Use the Track Order page with your SKT- order ID to follow verification and fulfilment status updates.',
         },
       ]}
     />

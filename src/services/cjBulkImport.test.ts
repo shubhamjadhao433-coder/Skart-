@@ -14,6 +14,7 @@ import {
   roundPriceToNine,
   runControlledBatch,
   saveBulkCheckpoint,
+  selectBulkImportQueueTargets,
   summarizeBulkProgress,
   type BulkItemProgressRow,
   type BulkJobCheckpoint,
@@ -617,3 +618,98 @@ test('MOCK: resumable checkpoint saves, reloads, and clears cleanly', () => {
   clearBulkCheckpoint('electronics', storage);
   assert.equal(loadBulkCheckpoint('electronics', storage), null);
 });
+
+test('MOCK: Phase 6 multi-batch startPage pagination handles 23,000+ catalogue discovery without assuming fixed size', () => {
+  const batch1 = computeBulkPaginationPlan({
+    targetQty: 'all',
+    startPage: 1,
+    pageSize: 50,
+    knownTotalRecords: 23450,
+    knownTotalPages: 469,
+  });
+  assert.equal(batch1.startPage, 1);
+  assert.equal(batch1.pagesToFetch.length, 20);
+  assert.equal(batch1.pagesToFetch[0], 1);
+  assert.equal(batch1.pagesToFetch[19], 20);
+  assert.equal(batch1.truncatedBySafetyCap, true);
+
+  const batch2 = computeBulkPaginationPlan({
+    targetQty: 500,
+    startPage: 21,
+    pageSize: 50,
+    knownTotalRecords: 23450,
+    knownTotalPages: 469,
+  });
+  assert.equal(batch2.pagesToFetch.length, 10);
+  assert.equal(batch2.pagesToFetch[0], 21);
+  assert.equal(batch2.pagesToFetch[9], 30);
+
+  // Tail end near page 469 only fetches remaining 1 page
+  const tail = computeBulkPaginationPlan({
+    targetQty: 'all',
+    startPage: 469,
+    pageSize: 50,
+    knownTotalRecords: 23450,
+    knownTotalPages: 469,
+  });
+  assert.deepEqual(tail.pagesToFetch, [469]);
+  assert.equal(tail.truncatedBySafetyCap, false);
+});
+
+test('MOCK: Phase 6 13-counter summary & resumable queue selector track pending, missing images, invalid pricing, unknown stock, and resume_failed', () => {
+  const rows = [
+    { cjProductId: 'P1', importStatus: 'NOT_IMPORTED' as const, alreadyExists: false, hasCategoryMapping: true },
+    { cjProductId: 'P2', importStatus: 'IMPORT_FAILED' as const, alreadyExists: false, hasCategoryMapping: true },
+    { cjProductId: 'P3', importStatus: 'ALREADY_IMPORTED' as const, alreadyExists: true, hasCategoryMapping: true },
+    {
+      cjProductId: 'P4',
+      importStatus: 'IMPORTED_DRAFT' as const,
+      alreadyExists: true,
+      hasCategoryMapping: true,
+      missingImages: true,
+      unknownInventory: true,
+      validation: evaluateBulkPublishEligibility({
+        name: 'Bad Draft',
+        imageUrls: [],
+        mappedSkartCategoryId: 'electronics',
+        validSkartCategoryIds: VALID_SKART_CATS,
+        variantCount: 1,
+        activeVariantCount: 1,
+        supplierLinked: true,
+        inventoryStatus: 'UNKNOWN',
+        verifiedStock: null,
+        shippingStatus: 'SHIPPING_UNKNOWN',
+        sellingPrice: 0,
+        compareAtPrice: 0,
+        supplierCostUsd: 5,
+        usdToInrRate: 85,
+      }),
+    },
+  ];
+
+  const summary = summarizeBulkProgress(rows);
+  assert.equal(summary.totalDiscovered, 4);
+  assert.equal(summary.totalImported, 2);
+  assert.equal(summary.importPending, 1);
+  assert.equal(summary.importSuccessful, 1);
+  assert.equal(summary.importFailed, 1);
+  assert.equal(summary.alreadyImported, 1);
+  assert.equal(summary.missingImages, 1);
+  assert.equal(summary.invalidPricing, 1);
+  assert.equal(summary.unknownInventory, 1);
+  assert.equal(summary.indiaShippingUnavailable, 1);
+  assert.equal(summary.progressPct, 75);
+
+  const failedTargets = selectBulkImportQueueTargets(rows, 'resume_failed', {});
+  assert.deepEqual(
+    failedTargets.map((t) => t.cjProductId),
+    ['P2']
+  );
+
+  const batchTargets = selectBulkImportQueueTargets(rows, 'batch500', {});
+  assert.deepEqual(
+    batchTargets.map((t) => t.cjProductId),
+    ['P1', 'P2']
+  );
+});
+

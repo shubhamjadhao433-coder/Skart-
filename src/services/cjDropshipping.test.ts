@@ -568,7 +568,8 @@ describe('Phase 5B CJdropshipping Product Listing V2.0 (MOCK Responses Only)', (
       assert.equal(ok.query.endSellPrice, 25.5);
     }
 
-    assert.equal(validateCjProductListQuery({ size: '50' }).ok, false); // exceeds cost-control cap of 20
+    assert.equal(validateCjProductListQuery({ size: '50' }).ok, true);
+    assert.equal(validateCjProductListQuery({ size: '51' }).ok, false); // exceeds cost-control cap of 50
     assert.equal(validateCjProductListQuery({ page: '0' }).ok, false);
     assert.equal(validateCjProductListQuery({ countryCode: 'IND' }).ok, false);
     assert.equal(validateCjProductListQuery({ startSellPrice: '30', endSellPrice: '10' }).ok, false);

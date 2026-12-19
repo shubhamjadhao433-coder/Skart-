@@ -24,14 +24,9 @@ import {
   where,
   writeBatch,
 } from 'firebase/firestore';
-import { CATEGORIES as DEMO_CATEGORIES } from '../data/categories';
 import { DEFAULT_LOCATION, DELIVERY_LOCATIONS } from '../data/locations';
 import { auth, db, handleFirestoreError, OperationType, testConnection } from '../lib/firebase';
-import { catalogService } from '../services/catalogService';
-import {
-  fetchCatalogFromFirestore,
-  seedDemoCatalogAsAdmin,
-} from '../services/firestoreCatalogService';
+import { fetchCatalogFromFirestore } from '../services/firestoreCatalogService';
 import { buildDemoOrder } from '../services/orderService';
 import type {
   CartItem,
@@ -91,10 +86,10 @@ export interface ProfileUpdateInput {
 interface StoreContextValue {
   categories: Category[];
   products: Product[];
-  catalogSource: 'firestore' | 'demo';
+  catalogSource: 'firestore' | 'error';
+  catalogError: string | null;
   catalogLoading: boolean;
   refreshCatalog: () => Promise<void>;
-  seedDemoCatalog: () => Promise<{ ok: boolean; message: string }>;
   pathname: string;
   searchQuery: string;
   navigate: (to: string) => void;
@@ -182,19 +177,10 @@ function mapFirestoreOrderStatusToDisplay(status: string): Order['status'] {
 }
 
 export function StoreProvider({ children }: { children: React.ReactNode }) {
-  const fallbackProducts = useMemo(
-    () =>
-      catalogService.getAllProducts().map((p) => ({
-        ...p,
-        isDemoData: true,
-        dataSource: 'demo' as const,
-      })),
-    []
-  );
-
-  const [categories, setCategories] = useState<Category[]>(DEMO_CATEGORIES);
-  const [products, setProducts] = useState<Product[]>(fallbackProducts);
-  const [catalogSource, setCatalogSource] = useState<'firestore' | 'demo'>('demo');
+  const [categories, setCategories] = useState<Category[]>([]);
+  const [products, setProducts] = useState<Product[]>([]);
+  const [catalogSource, setCatalogSource] = useState<'firestore' | 'error'>('firestore');
+  const [catalogError, setCatalogError] = useState<string | null>(null);
   const [catalogLoading, setCatalogLoading] = useState<boolean>(true);
 
   const productMap = useMemo(() => new Map(products.map((p) => [p.id, p])), [products]);
@@ -236,6 +222,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       setCategories(result.categories);
       setProducts(result.products);
       setCatalogSource(result.source);
+      setCatalogError(result.errorMessage ?? null);
     } finally {
       setCatalogLoading(false);
     }
@@ -512,12 +499,12 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             orderId: oDoc.id,
             createdAt: createdAtStr,
             userId: uid,
-            isDemoOrder: true,
+            isDemoOrder: data.isDemoOrder === true,
             storageSource: 'firestore',
             serverVerified: Boolean(data.serverVerified),
             shippingMethodId: typeof data.shippingMethodId === 'string' ? data.shippingMethodId : undefined,
             paymentMethod: data.paymentMethod === 'cod' ? 'cod' : 'upi',
-            paymentStatus: 'Draft — Pending Server Verification',
+            paymentStatus: 'Pending Verification',
             status: statusLabel,
             estimatedDeliveryRange: 'Verified at fulfilment',
             customer: {
@@ -975,24 +962,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     [firebaseUser, profileRecord?.email, showToast]
   );
 
-  const seedDemoCatalog = useCallback(async () => {
-    if (!isFirebaseAdmin) {
-      return { ok: false, message: 'Only authorized administrators can seed catalog data.' };
-    }
-    try {
-      const summary = await seedDemoCatalogAsAdmin();
-      await refreshCatalog();
-      return {
-        ok: true,
-        message: `Seeded ${summary.categoriesSeeded} demo categories, ${summary.productsSeeded} demo products, and ${summary.suppliersSeeded} disabled supplier records in Firestore.`,
-      };
-    } catch (err) {
-      return {
-        ok: false,
-        message: err instanceof Error ? err.message : 'Unable to seed catalog data.',
-      };
-    }
-  }, [isFirebaseAdmin, refreshCatalog]);
+
 
   const placeOrderDraft = useCallback(
     async (params: PlaceOrderDraftParams): Promise<Order> => {
@@ -1046,7 +1016,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             paymentStatus: 'pending_verification',
             orderStatus: 'pending_verification',
             serverVerified: false,
-            isDemoOrder: true,
+            isDemoOrder: false,
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
           });
@@ -1150,9 +1120,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     categories,
     products,
     catalogSource,
+    catalogError,
     catalogLoading,
     refreshCatalog,
-    seedDemoCatalog,
     pathname: parsedUrl.pathname,
     searchQuery: parsedUrl.searchQuery,
     navigate,

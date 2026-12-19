@@ -125,17 +125,17 @@ export function CheckoutPage() {
             <CheckCircle2 className="h-8 w-8 shrink-0" aria-hidden="true" />
             <div>
               <h1 className="font-heading text-2xl font-bold text-[#111827]">
-                Order Request Draft Saved
+                Order Request Submitted
               </h1>
               <p className="text-sm text-gray-600">
-                Draft ID:{' '}
+                Order ID:{' '}
                 <span className="tabular-nums font-semibold text-[#111827]">
                   {placedOrder.orderId}
                 </span>{' '}
                 ·{' '}
                 <span>
                   {placedOrder.storageSource === 'firestore'
-                    ? 'Saved to your account'
+                    ? 'Saved to your SKART account'
                     : 'Saved locally in this browser'}
                 </span>
               </p>
@@ -143,9 +143,7 @@ export function CheckoutPage() {
           </div>
 
           <div className="mt-6 rounded-xl bg-amber-50 p-4 text-xs leading-relaxed text-amber-900">
-            No payment was charged, and no live supplier order was transmitted. Server-side Cloud
-            Functions will re-verify prices, stock, and all 7 COD eligibility rules once external
-            supplier APIs and payment gateways are connected.
+            Your order request is pending payment and stock verification before fulfilment dispatch.
           </div>
 
           <dl className="mt-6 grid grid-cols-1 gap-4 border-y border-gray-200 py-5 text-sm sm:grid-cols-2">
@@ -178,7 +176,7 @@ export function CheckoutPage() {
           </dl>
 
           <div className="mt-6 space-y-2.5">
-            <h2 className="font-heading text-sm font-semibold text-[#111827]">Items in Draft</h2>
+            <h2 className="font-heading text-sm font-semibold text-[#111827]">Order Items</h2>
             {placedOrder.items.map((item, idx) => (
               <div
                 key={`${item.productId}-${idx}`}
@@ -205,7 +203,7 @@ export function CheckoutPage() {
               onClick={() => navigate(`/track-order?id=${encodeURIComponent(placedOrder.orderId)}`)}
               className="rounded-lg bg-[#7C3AED] px-6 py-3 text-sm font-semibold text-white hover:bg-[#6D28D9]"
             >
-              Track Order Draft
+              Track Order
             </button>
             <button
               type="button"
@@ -740,12 +738,12 @@ export function CheckoutPage() {
               disabled={submitting}
               className="mt-6 w-full rounded-lg bg-[#7C3AED] px-6 py-3.5 text-sm font-semibold text-white transition-colors hover:bg-[#6D28D9] disabled:opacity-60"
             >
-              {submitting ? 'Saving Draft…' : 'Save Order Request Draft'}
+              {submitting ? 'Submitting Order…' : 'Place Order Request'}
             </button>
             <p className="mt-2.5 text-center text-[11px] leading-relaxed text-gray-500">
               {firebaseUser
-                ? 'Saves as a pending-verification draft in your SKART account. No payment is charged.'
-                : 'Saves locally as a guest preview draft. Sign in with Google on Account to sync drafts.'}
+                ? 'Saves your order request to your SKART account for verification.'
+                : 'Sign in on Account to sync your order across devices.'}
             </p>
           </div>
         </aside>

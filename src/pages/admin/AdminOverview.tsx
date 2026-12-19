@@ -12,6 +12,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import type { AdminDashboardSnapshot } from '../../services/adminService';
+import type { CjLiveDiagnosticsSnapshot } from '../../services/suppliers/cjDiagnostics';
 import { getFrontendIntegrationStatuses } from '../../services/suppliers/integrationStatus';
 import type { AdminSection } from '../../types/admin';
 import { computeDashboardMetrics } from '../../utils/adminMetrics';
@@ -19,21 +20,26 @@ import { formatInr } from '../../utils/commerce';
 
 interface AdminOverviewProps {
   data: AdminDashboardSnapshot;
+  cjDiagnostics?: CjLiveDiagnosticsSnapshot | null;
   onRefresh: () => void;
-  onSeedCatalog: () => Promise<void>;
-  seeding: boolean;
   onNavigateSection: (section: AdminSection) => void;
 }
 
 export function AdminOverview({
   data,
+  cjDiagnostics,
   onRefresh,
-  onSeedCatalog,
-  seeding,
   onNavigateSection,
 }: AdminOverviewProps) {
   const metrics = computeDashboardMetrics(data);
   const integrations = getFrontendIntegrationStatuses();
+  const cjStatusLabel = cjDiagnostics
+    ? cjDiagnostics.liveProductApisStatusLabel
+    : data.cjSyncMeta?.connectionStatus === 'Connected' || data.cjSyncMeta?.connectionStatus === 'connected'
+      ? 'Authentication Connected'
+      : data.cjSyncMeta?.connectionStatus === 'Authentication Failed' || data.cjSyncMeta?.connectionStatus === 'auth_failed'
+        ? 'API Request Failed'
+        : 'Configuration Missing';
   const hasNoCatalogData = data.products.length === 0 && data.categories.length === 0;
 
   const cards = [
@@ -166,10 +172,10 @@ export function AdminOverview({
             <div className="max-w-xl">
               <div className="flex items-center gap-2 text-[#5B21B6]">
                 <Database className="h-5 w-5" aria-hidden="true" />
-                <h2 className="font-heading text-base font-bold">Firestore catalog is currently empty</h2>
+                <h2 className="font-heading text-base font-bold">No catalogue products or categories yet</h2>
               </div>
               <p className="mt-1.5 text-sm leading-relaxed text-[#4C1D95]">
-                No products or categories have been written to Cloud Firestore yet. You can add items manually or seed the 7 default demo categories, 21 demo products, disabled supplier records, and default shipping/PIN rules.
+                Your Firestore catalogue is ready for real products. Create products manually or import verified inventory from your supplier panel.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2.5">
@@ -178,15 +184,14 @@ export function AdminOverview({
                 onClick={() => onNavigateSection('products')}
                 className="rounded-lg border border-[#C4B5FD] bg-white px-4 py-2 text-sm font-semibold text-[#5B21B6] hover:bg-purple-50"
               >
-                Add Product Manually
+                Add Product
               </button>
               <button
                 type="button"
-                disabled={seeding}
-                onClick={() => void onSeedCatalog()}
-                className="rounded-lg bg-[#7C3AED] px-4 py-2 text-sm font-semibold text-white hover:bg-[#6D28D9] disabled:opacity-60"
+                onClick={() => onNavigateSection('suppliers')}
+                className="rounded-lg bg-[#7C3AED] px-4 py-2 text-sm font-semibold text-white hover:bg-[#6D28D9]"
               >
-                {seeding ? 'Seeding Firestore…' : 'Seed Demo Catalog'}
+                Import from CJdropshipping
               </button>
             </div>
           </div>
@@ -254,18 +259,27 @@ export function AdminOverview({
             </button>
           </div>
           <p className="mt-1 text-xs text-gray-500">
-            All third-party supplier and payment APIs remain disabled until server credentials are configured.
+            Status reflects verified server credentials; unconfigured integrations remain disabled.
           </p>
           <ul className="mt-4 space-y-2.5">
-            {integrations.map((item) => (
-              <li
-                key={item.key}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-gray-100 bg-[#F9FAFB] px-3.5 py-2.5"
-              >
-                <span className="text-xs font-semibold text-[#111827]">{item.label}</span>
-                <span className="text-[11px] font-semibold text-amber-700">{item.badgeLabel}</span>
-              </li>
-            ))}
+            {integrations.map((item) => {
+              const displayLabel = item.key === 'cjdropshipping' ? cjStatusLabel : 'Configuration Missing';
+              const toneClass =
+                displayLabel === 'Live Product APIs Ready' || displayLabel === 'Authentication Connected'
+                  ? 'text-emerald-700'
+                  : displayLabel === 'API Request Failed'
+                    ? 'text-red-700'
+                    : 'text-amber-700';
+              return (
+                <li
+                  key={item.key}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-gray-100 bg-[#F9FAFB] px-3.5 py-2.5"
+                >
+                  <span className="text-xs font-semibold text-[#111827]">{item.label}</span>
+                  <span className={`text-[11px] font-semibold ${toneClass}`}>{displayLabel}</span>
+                </li>
+              );
+            })}
           </ul>
         </section>
       </div>

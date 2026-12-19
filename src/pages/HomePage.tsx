@@ -6,17 +6,14 @@ import { ProductCard } from '../components/ProductCard';
 import { useStore } from '../context/StoreContext';
 
 export function HomePage() {
-  const { navigate, categories, products, catalogSource, recentlyViewedIds, subscribeNewsletter } = useStore();
+  const { navigate, categories, products, catalogLoading, recentlyViewedIds, subscribeNewsletter } = useStore();
 
-  const trending = ['prd-aura-anc-headphones', 'prd-pulse-smartwatch', 'prd-utility-overshirt', 'prd-stride-knit-runner']
-    .map((id) => products.find((p) => p.id === id))
-    .filter((p): p is NonNullable<typeof p> => Boolean(p));
-  const todaysDeals = ['prd-qi-desk-dock', 'prd-linen-tote-jacket', 'prd-botanical-mist', 'prd-modular-synth-lamp']
-    .map((id) => products.find((p) => p.id === id))
-    .filter((p): p is NonNullable<typeof p> => Boolean(p));
-  const bestSellers = ['prd-lumina-vitamin-c', 'prd-mono-kettle', 'prd-magnetic-wood-blocks', 'prd-ceramic-tumbler']
-    .map((id) => products.find((p) => p.id === id))
-    .filter((p): p is NonNullable<typeof p> => Boolean(p));
+  const trendingByTag = products.filter((p) => p.collections.includes('trending')).slice(0, 4);
+  const trending = trendingByTag.length > 0 ? trendingByTag : products.slice(0, 4);
+  const dealsByTag = products.filter((p) => p.collections.includes('todays-deal') || p.originalPrice > p.price).slice(0, 4);
+  const todaysDeals = dealsByTag.length > 0 ? dealsByTag : products.slice(0, 4);
+  const bestByTag = products.filter((p) => p.collections.includes('best-seller')).slice(0, 4);
+  const bestSellers = bestByTag.length > 0 ? bestByTag : products.slice(0, 4);
   const recentlyViewed = recentlyViewedIds
     .map((id) => products.find((p) => p.id === id))
     .filter((p): p is NonNullable<typeof p> => Boolean(p))
@@ -127,38 +124,57 @@ export function HomePage() {
             View all
           </a>
         </div>
-        <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4">
-          {categories.map((cat) => (
-            <CategoryCard key={cat.slug} category={cat} />
-          ))}
-          <a
-            href="/products"
-            onClick={(e) => {
-              e.preventDefault();
-              navigate('/products');
-            }}
-            className="group flex flex-col justify-between overflow-hidden rounded-xl border border-[#111827] bg-[#111827] p-5 text-white transition-transform duration-200 hover:-translate-y-0.5 hover:shadow-md"
-          >
-            <div>
-              <p className="text-xs font-semibold text-[#FDBA74]">
-                {catalogSource === 'firestore' ? 'Firestore Demo Catalog' : 'Demo Catalog'}
-              </p>
-              <h3 className="mt-2 font-heading text-xl font-bold leading-snug">
-                Explore all {products.length} demo products
-              </h3>
-              <p className="mt-2 text-xs leading-relaxed text-gray-300">
-                Sample catalog items — live supplier sync and payment APIs are disabled.
-              </p>
-            </div>
-            <div className="mt-6 flex items-center justify-between text-sm font-semibold text-[#C4B5FD]">
-              <span>Browse Catalog</span>
-              <ArrowRight
-                className="h-4 w-4 transition-transform group-hover:translate-x-1"
-                aria-hidden="true"
-              />
-            </div>
-          </a>
-        </div>
+        {catalogLoading ? (
+          <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4" aria-busy="true">
+            {Array.from({ length: 4 }).map((_, i) => (
+              <div key={i} className="h-44 animate-pulse rounded-xl border border-gray-200 bg-white" />
+            ))}
+          </div>
+        ) : categories.length === 0 ? (
+          <div className="rounded-xl border border-gray-200 bg-white px-6 py-12 text-center">
+            <h3 className="font-heading text-lg font-semibold text-[#111827]">
+              No categories available yet.
+            </h3>
+            <p className="mt-1.5 text-sm text-gray-600">
+              Categories will appear here when they are published to the catalogue.
+            </p>
+          </div>
+        ) : (
+          <div className="grid grid-cols-2 gap-4 sm:grid-cols-3 lg:grid-cols-4">
+            {categories.map((cat) => (
+              <CategoryCard key={cat.slug} category={cat} />
+            ))}
+            <a
+              href="/products"
+              onClick={(e) => {
+                e.preventDefault();
+                navigate('/products');
+              }}
+              className="group flex flex-col justify-between overflow-hidden rounded-xl border border-[#111827] bg-[#111827] p-5 text-white transition-transform duration-200 hover:-translate-y-0.5 hover:shadow-md"
+            >
+              <div>
+                <p className="text-xs font-semibold text-[#FDBA74]">
+                  SKART Catalogue
+                </p>
+                <h3 className="mt-2 font-heading text-xl font-bold leading-snug">
+                  {products.length > 0
+                    ? `Explore all ${products.length} ${products.length === 1 ? 'product' : 'products'}`
+                    : 'Browse our catalogue'}
+                </h3>
+                <p className="mt-2 text-xs leading-relaxed text-gray-300">
+                  Discover published products with clear pricing and delivery timelines.
+                </p>
+              </div>
+              <div className="mt-6 flex items-center justify-between text-sm font-semibold text-[#C4B5FD]">
+                <span>Browse Catalog</span>
+                <ArrowRight
+                  className="h-4 w-4 transition-transform group-hover:translate-x-1"
+                  aria-hidden="true"
+                />
+              </div>
+            </a>
+          </div>
+        )}
       </section>
 
       {/* Trending Products */}
@@ -181,68 +197,89 @@ export function HomePage() {
             See trending
           </a>
         </div>
-        <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-4">
-          {trending.map((product) => (
-            <ProductCard key={product.id} product={product} />
-          ))}
-        </div>
-      </section>
-
-      {/* Today's Deals */}
-      <section aria-labelledby="heading-deals" className="bg-white py-14">
-        <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
-          <div className="mb-6 flex items-end justify-between gap-4">
-            <div>
-              <h2 id="heading-deals" className="font-heading text-2xl font-bold text-[#111827] sm:text-3xl">
-                Today&apos;s Deals
-              </h2>
-              <p className="mt-1 text-sm text-gray-600">Markdown highlights across partner-stocked favorites.</p>
-            </div>
-            <a
-              href="/products?collection=todays-deal"
-              onClick={(e) => {
-                e.preventDefault();
-                navigate('/products?collection=todays-deal');
-              }}
-              className="whitespace-nowrap shrink-0 text-sm font-semibold text-[#F97316] hover:text-[#EA580C]"
-            >
-              Browse deals
-            </a>
+        {catalogLoading ? (
+          <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-4" aria-busy="true">
+            {Array.from({ length: 4 }).map((_, i) => (
+              <div key={i} className="h-80 animate-pulse rounded-xl border border-gray-200 bg-white" />
+            ))}
           </div>
+        ) : products.length === 0 ? (
+          <div className="rounded-xl border border-gray-200 bg-white px-6 py-16 text-center">
+            <h3 className="font-heading text-xl font-semibold text-[#111827]">
+              No products available yet.
+            </h3>
+            <p className="mx-auto mt-2 max-w-md text-sm text-gray-600">
+              Products will appear here when they are added to the catalogue.
+            </p>
+          </div>
+        ) : (
           <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-4">
-            {todaysDeals.map((product) => (
+            {trending.map((product) => (
               <ProductCard key={product.id} product={product} />
             ))}
           </div>
-        </div>
+        )}
       </section>
 
-      {/* Best Sellers */}
-      <section aria-labelledby="heading-bestsellers" className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
-        <div className="mb-6 flex items-end justify-between gap-4">
-          <div>
-            <h2 id="heading-bestsellers" className="font-heading text-2xl font-bold text-[#111827] sm:text-3xl">
-              Best Sellers
-            </h2>
-            <p className="mt-1 text-sm text-gray-600">Most reviewed items loved by SKART shoppers.</p>
+      {/* Today's Deals */}
+      {todaysDeals.length > 0 && (
+        <section aria-labelledby="heading-deals" className="bg-white py-14">
+          <div className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
+            <div className="mb-6 flex items-end justify-between gap-4">
+              <div>
+                <h2 id="heading-deals" className="font-heading text-2xl font-bold text-[#111827] sm:text-3xl">
+                  Today&apos;s Deals
+                </h2>
+                <p className="mt-1 text-sm text-gray-600">Value highlights across published favorites.</p>
+              </div>
+              <a
+                href="/products?collection=todays-deal"
+                onClick={(e) => {
+                  e.preventDefault();
+                  navigate('/products?collection=todays-deal');
+                }}
+                className="whitespace-nowrap shrink-0 text-sm font-semibold text-[#F97316] hover:text-[#EA580C]"
+              >
+                Browse deals
+              </a>
+            </div>
+            <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-4">
+              {todaysDeals.map((product) => (
+                <ProductCard key={product.id} product={product} />
+              ))}
+            </div>
           </div>
-          <a
-            href="/products?collection=best-seller"
-            onClick={(e) => {
-              e.preventDefault();
-              navigate('/products?collection=best-seller');
-            }}
-            className="whitespace-nowrap shrink-0 text-sm font-semibold text-[#7C3AED] hover:text-[#6D28D9]"
-          >
-            All best sellers
-          </a>
-        </div>
-        <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-4">
-          {bestSellers.map((product) => (
-            <ProductCard key={product.id} product={product} />
-          ))}
-        </div>
-      </section>
+        </section>
+      )}
+
+      {/* Best Sellers */}
+      {bestSellers.length > 0 && (
+        <section aria-labelledby="heading-bestsellers" className="mx-auto max-w-7xl px-4 sm:px-6 lg:px-8">
+          <div className="mb-6 flex items-end justify-between gap-4">
+            <div>
+              <h2 id="heading-bestsellers" className="font-heading text-2xl font-bold text-[#111827] sm:text-3xl">
+                Best Sellers
+              </h2>
+              <p className="mt-1 text-sm text-gray-600">Popular items loved by SKART shoppers.</p>
+            </div>
+            <a
+              href="/products?collection=best-seller"
+              onClick={(e) => {
+                e.preventDefault();
+                navigate('/products?collection=best-seller');
+              }}
+              className="whitespace-nowrap shrink-0 text-sm font-semibold text-[#7C3AED] hover:text-[#6D28D9]"
+            >
+              All best sellers
+            </a>
+          </div>
+          <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 lg:grid-cols-4">
+            {bestSellers.map((product) => (
+              <ProductCard key={product.id} product={product} />
+            ))}
+          </div>
+        </section>
+      )}
 
       {/* Recently Viewed */}
       {recentlyViewed.length > 0 && (

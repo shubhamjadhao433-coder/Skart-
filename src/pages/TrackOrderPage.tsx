@@ -32,9 +32,8 @@ export function TrackOrderPage() {
       <div className="rounded-2xl border border-gray-200 bg-white p-6 sm:p-8">
         <h1 className="font-heading text-3xl font-bold text-[#111827]">Track Your Order</h1>
         <p className="mt-2 text-sm text-gray-600">
-          Enter your SKART order draft ID (for example: <span className="font-mono text-xs text-[#111827]">SKT-123456</span>)
-          to inspect its status timeline. Live supplier &amp; courier tracking will activate when
-          external fulfilment APIs are connected.
+          Enter your SKART order ID (for example: <span className="font-mono text-xs text-[#111827]">SKT-123456</span>)
+          to inspect its status timeline and delivery progress.
         </p>
 
         <form onSubmit={handleSubmit} className="mt-6 flex flex-col gap-3 sm:flex-row">
@@ -61,11 +60,10 @@ export function TrackOrderPage() {
           <div className="mt-8 rounded-xl border border-gray-200 bg-[#F9FAFB] p-6 text-center">
             <PackageSearch className="mx-auto h-9 w-9 text-gray-400" aria-hidden="true" />
             <h2 className="mt-3 font-heading text-base font-semibold text-[#111827]">
-              No matching demo order found
+              No matching order found
             </h2>
             <p className="mt-1 text-sm text-gray-600">
-              Only orders placed in this browser session are stored in Phase 1. Double-check your
-              order ID or place a demo order from checkout.
+              Double-check your SKART order ID or sign in on your Account page to view synced orders.
             </p>
           </div>
         )}
@@ -137,7 +135,7 @@ export function TrackOrderPage() {
         {orders.length > 0 && !result && (
           <div className="mt-8 border-t border-gray-200 pt-6">
             <h2 className="font-heading text-sm font-semibold text-[#111827]">
-              Recent Demo Orders in This Browser
+              Recent Orders
             </h2>
             <div className="mt-3 space-y-2">
               {orders.slice(0, 5).map((o) => (

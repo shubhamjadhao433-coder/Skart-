@@ -1,4 +1,4 @@
-import { FormEvent, useState } from 'react';
+import { FormEvent, useEffect, useState } from 'react';
 import {
   Activity,
   Boxes,
@@ -16,6 +16,19 @@ import {
 } from 'lucide-react';
 import { AdminCjPanel } from './AdminCjPanel';
 import {
+  computeLandedPricingBreakdown,
+  convertAmountToInr,
+  formatInrWithDecimals,
+  formatUsd,
+  isValidExchangeRate,
+} from '../../services/currencyConversionService';
+import {
+  loadAdminPricingRules,
+  resolveEffectiveCategoryRule,
+  subscribeAdminPricingRules,
+  type AdminPricingRulesState,
+} from '../../utils/pricingRules';
+import {
   saveAdminSupplier,
   saveAdminSupplierProductMapping,
   saveProductSupplierMappingDoc,
@@ -28,6 +41,7 @@ import {
   type CentralCodCheckResult,
 } from '../../services/payment/codEligibilityService';
 import { unifiedSupplierAdapters } from '../../services/suppliers';
+import type { CjLiveDiagnosticsSnapshot } from '../../services/suppliers/cjDiagnostics';
 import { getFrontendIntegrationStatuses } from '../../services/suppliers/integrationStatus';
 import type {
   AdminApiLogRecord,
@@ -78,6 +92,8 @@ interface AdminSuppliersProps {
   supplierOrders: AdminSupplierOrderRecord[];
   apiLogs: AdminApiLogRecord[];
   cjSyncMeta: AdminCjSyncMeta | null;
+  cjDiagnostics?: CjLiveDiagnosticsSnapshot | null;
+  onDiagnosticsUpdated?: (next: CjLiveDiagnosticsSnapshot) => void;
   supplierCategories: AdminSupplierCategoryRecord[];
   supplierShippingQuotes: AdminSupplierShippingQuoteRecord[];
   skartCategories: AdminCategoryRecord[];
@@ -98,6 +114,8 @@ export function AdminSuppliers({
   supplierOrders,
   apiLogs,
   cjSyncMeta,
+  cjDiagnostics,
+  onDiagnosticsUpdated,
   supplierCategories,
   supplierShippingQuotes,
   skartCategories,
@@ -110,6 +128,22 @@ export function AdminSuppliers({
   const [activeTab, setActiveTab] = useState<SupplierTab>('suppliers');
 
   const integrations = getFrontendIntegrationStatuses();
+  const cjAuthBadge = cjDiagnostics
+    ? cjDiagnostics.authStatusLabel
+    : cjSyncMeta?.connectionStatus === 'Connected' || cjSyncMeta?.connectionStatus === 'connected'
+      ? 'Authentication Connected'
+      : cjSyncMeta?.connectionStatus === 'Authentication Failed' || cjSyncMeta?.connectionStatus === 'auth_failed'
+        ? 'API Request Failed'
+        : 'Configuration Missing';
+  const cjLiveApiBadge = cjDiagnostics
+    ? cjDiagnostics.liveProductApisStatusLabel
+    : cjAuthBadge === 'Configuration Missing'
+      ? 'Configuration Missing'
+      : 'Live Product APIs Disabled';
+  const cjCombinedSummary =
+    cjAuthBadge === 'Authentication Connected' && cjLiveApiBadge === 'Live Product APIs Ready'
+      ? 'Authentication Connected · Live Product APIs Ready'
+      : `${cjAuthBadge} · ${cjLiveApiBadge}`;
   const productMap = new Map(products.map((p) => [p.productId, p]));
   const supplierMap = new Map(suppliers.map((s) => [s.supplierId, s]));
   const credMap = new Map(supplierCredentials.map((c) => [c.supplierId, c]));
@@ -486,15 +520,27 @@ export function AdminSuppliers({
         </div>
       </div>
 
-      {/* Honest Disclaimer Banner */}
-      <div className="flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 p-4 text-xs leading-relaxed text-amber-900">
-        <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
-        <span>
-          <strong>Live Supplier APIs Disabled:</strong> CJdropshipping, Indian Supplier, Additional
-          Supplier, and Custom Supplier are isolated placeholder adapters. No real credentials are
-          connected, no API keys are stored in Firestore or the browser, and supplier orders are
-          never auto-submitted.
-        </span>
+      {/* Honest Security & Status Banner */}
+      <div className="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-gray-200 bg-[#F9FAFB] p-4 text-xs leading-relaxed text-gray-700">
+        <div className="flex min-w-0 flex-1 items-start gap-2.5">
+          <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-[#7C3AED]" aria-hidden="true" />
+          <span>
+            <strong>Supplier Security Policy:</strong> CJdropshipping V2.0 —{' '}
+            <span className="font-semibold text-[#111827]">{cjCombinedSummary}</span>.
+            {cjDiagnostics?.reason ? ` ${cjDiagnostics.reason}` : ''} All supplier API keys and
+            tokens remain isolated server-side, and supplier fulfilment orders are never submitted
+            automatically.
+          </span>
+        </div>
+        {activeTab !== 'cjdropshipping' && (
+          <button
+            type="button"
+            onClick={() => setActiveTab('cjdropshipping')}
+            className="shrink-0 rounded-lg border border-[#DDD6FE] bg-white px-3 py-1.5 text-xs font-semibold text-[#5B21B6] hover:bg-[#F5F3FF]"
+          >
+            Open CJ Diagnostics &amp; Discovery Test
+          </button>
+        )}
       </div>
 
       {/* Section Tabs */}
@@ -529,6 +575,8 @@ export function AdminSuppliers({
       {activeTab === 'cjdropshipping' && (
         <AdminCjPanel
           meta={cjSyncMeta}
+          cjDiagnostics={cjDiagnostics}
+          onDiagnosticsUpdated={onDiagnosticsUpdated}
           supplierCategories={supplierCategories}
           supplierShippingQuotes={supplierShippingQuotes}
           skartCategories={skartCategories}
@@ -550,33 +598,53 @@ export function AdminSuppliers({
               <div className="flex items-center gap-2">
                 <Layers className="h-4 w-4 text-[#7C3AED]" aria-hidden="true" />
                 <h2 className="font-heading text-base font-bold text-[#111827]">
-                  Phase 4 Placeholder Adapters ({unifiedSupplierAdapters.length})
+                  Supplier Adapter Registry ({unifiedSupplierAdapters.length})
                 </h2>
               </div>
-              <span className="text-xs font-medium text-amber-700">
-                13-method common interface · All disconnected
+              <span className="text-xs font-medium text-gray-600">
+                13-method common interface · Server-verified connections only
               </span>
             </div>
 
             <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2">
-              {unifiedSupplierAdapters.map((adapter) => (
-                <div
-                  key={adapter.adapterKey}
-                  className="rounded-xl border border-gray-200 bg-[#F9FAFB] p-4"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-sm font-semibold text-[#111827]">
-                      {adapter.displayName}
-                    </span>
-                    <span className="text-xs font-semibold text-amber-700">
-                      {adapter.isConnected ? 'Connected' : 'Placeholder — Disconnected'}
-                    </span>
+              {unifiedSupplierAdapters.map((adapter) => {
+                const statusBadge =
+                  adapter.adapterKey === 'cjdropshipping'
+                    ? cjCombinedSummary
+                    : adapter.isConnected
+                      ? 'Authentication Connected'
+                      : 'Configuration Missing';
+                const badgeColor =
+                  adapter.adapterKey === 'cjdropshipping'
+                    ? cjLiveApiBadge === 'Live Product APIs Ready' &&
+                      cjAuthBadge === 'Authentication Connected'
+                      ? 'text-emerald-700'
+                      : cjLiveApiBadge === 'API Request Failed' ||
+                          cjAuthBadge === 'API Request Failed'
+                        ? 'text-red-700'
+                        : 'text-amber-700'
+                    : adapter.isConnected
+                      ? 'text-emerald-700'
+                      : 'text-amber-700';
+                return (
+                  <div
+                    key={adapter.adapterKey}
+                    className="rounded-xl border border-gray-200 bg-[#F9FAFB] p-4"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-sm font-semibold text-[#111827]">
+                        {adapter.displayName}
+                      </span>
+                      <span className={`text-xs font-semibold ${badgeColor}`}>
+                        {statusBadge}
+                      </span>
+                    </div>
+                    <p className="mt-1 font-mono text-[11px] text-gray-500">
+                      adapterKey: {adapter.adapterKey}
+                    </p>
                   </div>
-                  <p className="mt-1 font-mono text-[11px] text-gray-500">
-                    adapterKey: {adapter.adapterKey}
-                  </p>
-                </div>
-              ))}
+                );
+              })}
             </div>
 
             <div className="mt-4 rounded-xl border border-gray-100 bg-gray-50 p-3">
@@ -597,7 +665,7 @@ export function AdminSuppliers({
             </div>
             {suppliers.length === 0 ? (
               <div className="px-6 py-10 text-center text-sm text-gray-600">
-                No supplier records in Firestore yet. Click &ldquo;Add Supplier&rdquo; or seed demo data from Overview.
+                No supplier records in Firestore yet. Click &ldquo;Add Supplier&rdquo; to register a supplier.
               </div>
             ) : (
               <div className="overflow-x-auto">
@@ -671,23 +739,47 @@ export function AdminSuppliers({
 
           <section className="rounded-2xl border border-gray-200 bg-white p-5">
             <h2 className="font-heading text-base font-bold text-[#111827]">
-              Optional Environment Secret Requirements
+              Server Environment Secret Requirements
             </h2>
             <div className="mt-4 grid grid-cols-1 gap-3 md:grid-cols-2">
-              {integrations.map((int) => (
-                <div key={int.key} className="rounded-xl border border-gray-100 bg-[#F9FAFB] p-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-sm font-semibold text-[#111827]">{int.label}</span>
-                    <span className="text-xs font-semibold text-amber-700">{int.badgeLabel}</span>
+              {integrations.map((int) => {
+                const isCj = int.key === 'cjdropshipping';
+                const statusText = isCj ? cjCombinedSummary : 'Configuration Missing';
+                const statusTone = isCj
+                  ? cjLiveApiBadge === 'Live Product APIs Ready' &&
+                    cjAuthBadge === 'Authentication Connected'
+                    ? 'text-emerald-700'
+                    : cjLiveApiBadge === 'API Request Failed' ||
+                        cjAuthBadge === 'API Request Failed'
+                      ? 'text-red-700'
+                      : 'text-amber-700'
+                  : 'text-amber-700';
+                const secretNames = isCj
+                  ? cjDiagnostics
+                    ? `CJ_API_KEY (${cjDiagnostics.hasCjApiKey ? 'Configured' : 'Missing'}) · CJ_WEBHOOK_SECRET (webhooks only)`
+                    : 'CJ_API_KEY (required for Auth & Product APIs)'
+                  : int.requiredServerSecrets.join(', ');
+                const flagSummary = isCj
+                  ? cjDiagnostics
+                    ? `ENABLE_CJ_LIVE_PRODUCT_APIS=${String(cjDiagnostics.featureFlags.enableCjLiveProductApis)}`
+                    : 'ENABLE_CJ_LIVE_PRODUCT_APIS'
+                  : int.enableFlagName;
+
+                return (
+                  <div key={int.key} className="rounded-xl border border-gray-100 bg-[#F9FAFB] p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-sm font-semibold text-[#111827]">{int.label}</span>
+                      <span className={`text-xs font-semibold ${statusTone}`}>{statusText}</span>
+                    </div>
+                    <p className="mt-1.5 text-xs text-gray-600">
+                      Server secret names: {secretNames}
+                    </p>
+                    <p className="mt-1 font-mono text-[11px] text-gray-500">
+                      Flag: {flagSummary}
+                    </p>
                   </div>
-                  <p className="mt-1.5 text-xs text-gray-600">
-                    Server secret names: {int.requiredServerSecrets.join(', ')}
-                  </p>
-                  <p className="mt-1 font-mono text-[11px] text-gray-500">
-                    Flag: {int.enableFlagName}
-                  </p>
-                </div>
-              ))}
+                );
+              })}
             </div>
           </section>
         </div>

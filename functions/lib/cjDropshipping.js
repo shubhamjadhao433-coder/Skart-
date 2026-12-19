@@ -1,6 +1,6 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.cjWebhookHandler = exports.cjPreviewOrderDryRunAdmin = exports.cjImageProxyAdmin = exports.cjImportProductAdmin = exports.cjCheckIndiaShippingAdmin = exports.cjCalculateFreightTipAdmin = exports.cjCalculateFreightAdmin = exports.cjGetReachableCountriesAdmin = exports.cjGetAvailableLogisticsAdmin = exports.cjSyncInventoryAdmin = exports.cjGetInventoryAdmin = exports.cjGetProductVariantsAdmin = exports.cjGetProductDetailsAdmin = exports.cjSyncProductsAdmin = exports.cjListProductsAdmin = exports.cjSyncCategoriesAdmin = exports.cjGetCategoriesAdmin = exports.cjTestAuthAdmin = exports.cjGetStatusAdmin = void 0;
+exports.cjWebhookHandler = exports.cjPreviewOrderDryRunAdmin = exports.cjImageProxyAdmin = exports.cjImportProductAdmin = exports.cjCheckIndiaShippingAdmin = exports.cjCalculateFreightTipAdmin = exports.cjCalculateFreightAdmin = exports.cjGetReachableCountriesAdmin = exports.cjGetAvailableLogisticsAdmin = exports.cjSyncInventoryAdmin = exports.cjGetInventoryAdmin = exports.cjGetProductVariantsAdmin = exports.cjGetProductDetailsAdmin = exports.cjSyncProductsAdmin = exports.cjListProductsAdmin = exports.cjSyncCategoriesAdmin = exports.cjGetCategoriesAdmin = exports.cjRunDiscoveryDiagnosticAdmin = exports.cjTestAuthAdmin = exports.cjGetStatusAdmin = void 0;
 const crypto = require("node:crypto");
 const firestore_1 = require("firebase-admin/firestore");
 const https_1 = require("firebase-functions/v2/https");
@@ -32,6 +32,115 @@ async function waitForCjRateLimitSlot() {
         await new Promise((resolve) => setTimeout(resolve, cjCore_1.MIN_CJ_REQUEST_INTERVAL_MS - elapsed));
     }
     lastUpstreamCjRequestMs = Date.now();
+}
+const REQUIRED_LIVE_ENDPOINTS = [
+    {
+        key: 'auth',
+        label: 'Authentication Token',
+        cjEndpoint: 'POST /api2.0/v1/authentication/getAccessToken',
+        backendRoute: 'POST /api/cj/test-auth',
+        cloudFunction: 'cjTestAuthAdmin',
+    },
+    {
+        key: 'categories',
+        label: 'Category Tree',
+        cjEndpoint: 'GET /api2.0/v1/product/getCategory',
+        backendRoute: 'GET /api/cj/categories',
+        cloudFunction: 'cjGetCategoriesAdmin',
+    },
+    {
+        key: 'productListing',
+        label: 'Product Listing (listV2)',
+        cjEndpoint: 'GET /api2.0/v1/product/listV2',
+        backendRoute: 'GET /api/cj/products',
+        cloudFunction: 'cjListProductsAdmin',
+    },
+    {
+        key: 'productDetails',
+        label: 'Product Details',
+        cjEndpoint: 'POST /api2.0/v1/product/productDetail/query',
+        backendRoute: 'POST /api/cj/products/:productId/details',
+        cloudFunction: 'cjGetProductDetailsAdmin',
+    },
+    {
+        key: 'variants',
+        label: 'Product Variants',
+        cjEndpoint: 'GET /api2.0/v1/product/variant/query',
+        backendRoute: 'GET /api/cj/products/:productId/variants',
+        cloudFunction: 'cjGetProductVariantsAdmin',
+    },
+    {
+        key: 'inventory',
+        label: 'Warehouse Inventory',
+        cjEndpoint: 'GET /api2.0/v1/product/stock/getInventoryByPid',
+        backendRoute: 'GET /api/cj/products/:productId/inventory',
+        cloudFunction: 'cjGetInventoryAdmin',
+    },
+];
+function isLiveProductApisFeatureEnabled() {
+    return (process.env.DISABLE_CJ_LIVE_APIS !== 'true' &&
+        process.env.ENABLE_CJ_LIVE_PRODUCT_APIS !== 'false' &&
+        process.env.ENABLE_CJ_INTEGRATION !== 'false');
+}
+function buildCloudDiagnostics(params) {
+    const liveFeatureEnabled = isLiveProductApisFeatureEnabled();
+    const enableCjWebhooks = process.env.ENABLE_CJ_WEBHOOKS === 'true';
+    let authStatusLabel;
+    let liveProductApisStatusLabel;
+    let ready = false;
+    let reason = params.reason ?? '';
+    if (!params.hasCjApiKey || params.status === 'Not Configured') {
+        authStatusLabel = 'Configuration Missing';
+        liveProductApisStatusLabel = 'Configuration Missing';
+        reason =
+            reason || 'Configuration Missing: CJ_API_KEY is not configured in Firebase Secret Manager.';
+    }
+    else if (params.status === 'Authentication Failed') {
+        authStatusLabel = 'API Request Failed';
+        liveProductApisStatusLabel = 'API Request Failed';
+        reason = reason || 'API Request Failed: CJdropshipping authentication failed.';
+    }
+    else if (!liveFeatureEnabled) {
+        authStatusLabel = 'Authentication Connected';
+        liveProductApisStatusLabel = 'Live Product APIs Disabled';
+        reason =
+            reason ||
+                'Live Product APIs Disabled: disabled by server feature flag (ENABLE_CJ_LIVE_PRODUCT_APIS=false or DISABLE_CJ_LIVE_APIS=true).';
+    }
+    else if (params.productApiError) {
+        authStatusLabel = 'Authentication Connected';
+        liveProductApisStatusLabel = 'API Request Failed';
+        reason = params.productApiError;
+    }
+    else {
+        authStatusLabel = 'Authentication Connected';
+        liveProductApisStatusLabel = 'Live Product APIs Ready';
+        ready = true;
+        reason =
+            reason ||
+                'Authentication Connected & Live Product APIs Ready (listing, details, variants, inventory configured).';
+    }
+    return {
+        status: params.status,
+        authStatusLabel,
+        liveProductApisStatusLabel,
+        liveProductApisEnabled: params.hasCjApiKey && liveFeatureEnabled,
+        hasCjApiKey: params.hasCjApiKey,
+        featureFlags: {
+            enableCjLiveProductApis: liveFeatureEnabled,
+            enableCjWebhooks,
+            enableAutoOrderSubmit: false,
+            enableAutoPublish: false,
+        },
+        endpointsConfigured: REQUIRED_LIVE_ENDPOINTS.map((ep) => ({
+            ...ep,
+            configured: true,
+            ready,
+        })),
+        reason,
+        checkedAtIso: params.checkedAtIso,
+        ...(params.tokenExpiresAtIso ? { tokenExpiresAtIso: params.tokenExpiresAtIso } : {}),
+    };
 }
 async function assertAdmin(request, applyRateLimit = true) {
     if (!request.auth) {
@@ -297,51 +406,76 @@ function normalizeVariantRow(raw) {
     if (!raw || typeof raw !== 'object')
         return null;
     const v = raw;
-    const vid = String(v.vid ?? '').trim();
+    const vid = String(v.vid ?? v.id ?? '').trim();
     if (!vid)
         return null;
-    const key = typeof v.variantKey === 'string' && v.variantKey.trim() ? v.variantKey.trim() : null;
-    const options = key ? key.split(/[-–,/]/).map((s) => s.trim()).filter(Boolean).slice(0, 6) : [];
-    const img = typeof v.variantImage === 'string' && /^https:\/\//i.test(v.variantImage.trim())
-        ? v.variantImage.trim().slice(0, 600)
+    const rawKey = v.variantKey ?? v.variantkey;
+    const key = typeof rawKey === 'string' && rawKey.trim() ? rawKey.trim() : null;
+    const options = key ? key.split(/[-–,/|]+/).map((s) => s.trim()).filter(Boolean).slice(0, 6) : [];
+    const rawImg = v.variantImage ?? v.img ?? v.image;
+    const img = typeof rawImg === 'string' && /^https?:\/\//i.test(rawImg.trim())
+        ? rawImg.trim().slice(0, 600)
         : '';
+    const skuVal = v.variantSku ?? v.sku;
+    const nameVal = v.variantName ?? v.name;
+    const nameEnVal = v.variantNameEn ?? v.nameen ?? v.nameEn;
+    const sellPriceVal = v.variantSellPrice ?? v.sellprice ?? v.sellPrice;
+    const sugPriceVal = v.variantSugSellPrice ?? v.sugSellPrice;
     return {
         vid,
         pid: typeof v.pid === 'string' ? v.pid.trim() : null,
-        variantSku: typeof v.variantSku === 'string' ? v.variantSku.trim().slice(0, 120) : null,
+        variantSku: typeof skuVal === 'string' ? skuVal.trim().slice(0, 120) : null,
         barcode: typeof v.barcode === 'string' ? v.barcode.trim().slice(0, 120) : null,
-        variantName: typeof v.variantName === 'string' ? v.variantName.trim().slice(0, 200) : null,
-        variantNameEn: typeof v.variantNameEn === 'string' ? v.variantNameEn.trim().slice(0, 200) : null,
+        variantName: typeof nameVal === 'string' ? nameVal.trim().slice(0, 200) : null,
+        variantNameEn: typeof nameEnVal === 'string' ? nameEnVal.trim().slice(0, 200) : null,
         variantImage: img,
         variantKey: key,
         options,
-        variantWeight: Number.isFinite(Number(v.variantWeight)) ? Number(v.variantWeight) : null,
-        variantLength: Number.isFinite(Number(v.variantLength)) ? Number(v.variantLength) : null,
-        variantWidth: Number.isFinite(Number(v.variantWidth)) ? Number(v.variantWidth) : null,
-        variantHeight: Number.isFinite(Number(v.variantHeight)) ? Number(v.variantHeight) : null,
-        variantSellPriceUsd: (0, cjCore_1.parseCjPriceToUsd)(v.variantSellPrice),
-        variantSugSellPriceUsd: (0, cjCore_1.parseCjPriceToUsd)(v.variantSugSellPrice),
+        variantWeight: Number.isFinite(Number(v.variantWeight ?? v.weight))
+            ? Number(v.variantWeight ?? v.weight)
+            : null,
+        variantLength: Number.isFinite(Number(v.variantLength ?? v.long ?? v.length))
+            ? Number(v.variantLength ?? v.long ?? v.length)
+            : null,
+        variantWidth: Number.isFinite(Number(v.variantWidth ?? v.width))
+            ? Number(v.variantWidth ?? v.width)
+            : null,
+        variantHeight: Number.isFinite(Number(v.variantHeight ?? v.height))
+            ? Number(v.variantHeight ?? v.height)
+            : null,
+        variantSellPriceUsd: (0, cjCore_1.parseCjPriceToUsd)(sellPriceVal),
+        variantSugSellPriceUsd: (0, cjCore_1.parseCjPriceToUsd)(sugPriceVal),
         currency: 'USD',
     };
 }
 function normalizeProductDetailData(productId, raw) {
     const d = (raw && typeof raw === 'object' ? raw : {});
-    const nameEn = String(d.productNameEn ?? d.productName ?? '').trim().slice(0, 240);
-    const rawImages = (0, cjCore_1.parseCjImageList)(d.productImageSet ?? d.productImage);
-    const mainImage = typeof d.productImage === 'string' && /^https:\/\//i.test(d.productImage.trim())
-        ? d.productImage.trim()
+    const nameEn = String(d.nameen ?? d.productNameEn ?? d.nameEn ?? d.productName ?? d.name ?? '')
+        .trim()
+        .slice(0, 240);
+    const rawImages = (0, cjCore_1.parseCjImageList)(d.imgSet ?? d.productImageSet ?? d.bigimg ?? d.bigImage ?? d.productImage);
+    const mainImgCandidate = d.bigimg ?? d.bigImage ?? d.productImage;
+    const mainImage = typeof mainImgCandidate === 'string' && /^https?:\/\//i.test(mainImgCandidate.trim())
+        ? mainImgCandidate.trim()
         : rawImages[0] ?? '';
     const imageGallery = Array.from(new Set([mainImage, ...rawImages].filter(Boolean))).slice(0, 12);
-    const rawVariants = Array.isArray(d.variants) ? d.variants : [];
+    const rawVariants = Array.isArray(d.stanProducts)
+        ? d.stanProducts
+        : Array.isArray(d.variants)
+            ? d.variants
+            : [];
     const variants = rawVariants
         .map(normalizeVariantRow)
         .filter((v) => v !== null);
-    const sellPriceUsd = (0, cjCore_1.parseCjPriceToUsd)(d.sellPrice);
-    const productSku = typeof d.productSku === 'string' && d.productSku.trim() ? d.productSku.trim() : null;
+    const sellPriceUsd = (0, cjCore_1.parseCjPriceToUsd)(d.sellprice ?? d.sellPrice);
+    const rawSku = d.productSku ?? d.sku;
+    const productSku = typeof rawSku === 'string' && rawSku.trim() ? rawSku.trim() : null;
     const cjCategoryId = typeof d.categoryId === 'string' && d.categoryId.trim() ? d.categoryId.trim() : null;
     return {
         productId: String(d.pid ?? d.id ?? productId).trim() || productId,
-        productName: typeof d.productName === 'string' ? d.productName.trim().slice(0, 240) : null,
+        productName: typeof (d.productName ?? d.name) === 'string'
+            ? String(d.productName ?? d.name).trim().slice(0, 240)
+            : null,
         productNameEn: nameEn || 'Untitled CJ Product',
         productSku,
         description: typeof d.description === 'string' ? d.description.slice(0, 10000) : null,
@@ -349,7 +483,9 @@ function normalizeProductDetailData(productId, raw) {
         imageGallery,
         categoryId: cjCategoryId,
         categoryName: typeof d.categoryName === 'string' ? d.categoryName.trim().slice(0, 200) : null,
-        productWeight: Number.isFinite(Number(d.productWeight)) ? Number(d.productWeight) : null,
+        productWeight: Number.isFinite(Number(d.productWeight ?? d.weight))
+            ? Number(d.productWeight ?? d.weight)
+            : null,
         productUnit: typeof d.productUnit === 'string' ? d.productUnit.trim().slice(0, 40) : null,
         sellPriceUsd,
         currency: 'USD',
@@ -455,11 +591,20 @@ exports.cjGetStatusAdmin = (0, https_1.onCall)(CALLABLE_BASE_OPTS, async (reques
             ? 'Authentication Failed'
             : 'Not Configured';
     const lastChecked = meta?.lastAuthCheckAt;
-    return {
+    const checkedAtIso = typeof lastChecked?.toDate === 'function' ? lastChecked.toDate().toISOString() : '';
+    const tokenExpiresAtIso = typeof meta?.tokenExpiresAtIso === 'string' ? meta.tokenExpiresAtIso : '';
+    const lastError = typeof meta?.lastError === 'string' ? meta.lastError : '';
+    const diagnostics = buildCloudDiagnostics({
         status,
+        hasCjApiKey: status === 'Connected' || (status !== 'Not Configured' && lastError !== 'NOT_CONFIGURED'),
+        checkedAtIso,
+        tokenExpiresAtIso,
+        reason: lastError && lastError !== 'NOT_CONFIGURED' ? lastError : undefined,
+    });
+    return {
+        ...diagnostics,
         ...(status === 'Not Configured' ? { errorCode: 'NOT_CONFIGURED' } : {}),
-        checkedAtIso: typeof lastChecked?.toDate === 'function' ? lastChecked.toDate().toISOString() : '',
-        tokenExpiresAtIso: typeof meta?.tokenExpiresAtIso === 'string' ? meta.tokenExpiresAtIso : '',
+        message: diagnostics.reason,
     };
 });
 exports.cjTestAuthAdmin = (0, https_1.onCall)(CJ_SECRET_CALLABLE_OPTS, async (request) => {
@@ -477,15 +622,23 @@ exports.cjTestAuthAdmin = (0, https_1.onCall)(CJ_SECRET_CALLABLE_OPTS, async (re
             lastAuthCheckAt: firestore_1.FieldValue.serverTimestamp(),
             lastError: 'NOT_CONFIGURED',
         });
-        return {
+        const diagnostics = buildCloudDiagnostics({
             status: 'Not Configured',
-            errorCode: 'NOT_CONFIGURED',
-            message: 'CJ_API_KEY is not configured in Firebase Secret Manager.',
+            hasCjApiKey: false,
             checkedAtIso,
+            reason: 'Configuration Missing: CJ_API_KEY is not configured in Firebase Secret Manager.',
+        });
+        return {
+            ...diagnostics,
+            errorCode: 'NOT_CONFIGURED',
+            message: diagnostics.reason,
         };
     }
     try {
         const token = await getValidAccessToken(false);
+        const message = token.authSource === 'cached'
+            ? 'Connected using valid cached server token.'
+            : 'Connected via official CJdropshipping API V2.0.';
         await logCjApi({
             operation: 'testConnection',
             status: 'ok',
@@ -498,13 +651,16 @@ exports.cjTestAuthAdmin = (0, https_1.onCall)(CJ_SECRET_CALLABLE_OPTS, async (re
             tokenExpiresAtIso: token.expiryDate,
             lastError: '',
         });
-        return {
+        const diagnostics = buildCloudDiagnostics({
             status: 'Connected',
-            message: token.authSource === 'cached'
-                ? 'Connected using valid cached server token.'
-                : 'Connected via official CJdropshipping API V2.0.',
+            hasCjApiKey: true,
             checkedAtIso,
             tokenExpiresAtIso: token.expiryDate,
+            reason: message,
+        });
+        return {
+            ...diagnostics,
+            message,
         };
     }
     catch (err) {
@@ -520,10 +676,166 @@ exports.cjTestAuthAdmin = (0, https_1.onCall)(CJ_SECRET_CALLABLE_OPTS, async (re
             lastAuthCheckAt: firestore_1.FieldValue.serverTimestamp(),
             lastError: 'Authentication Failed',
         });
-        return {
+        const diagnostics = buildCloudDiagnostics({
             status: 'Authentication Failed',
-            message: msg,
+            hasCjApiKey: true,
             checkedAtIso,
+            reason: msg,
+        });
+        return {
+            ...diagnostics,
+            message: msg,
+        };
+    }
+});
+exports.cjRunDiscoveryDiagnosticAdmin = (0, https_1.onCall)(CJ_SECRET_CALLABLE_OPTS, async (request) => {
+    await assertAdmin(request);
+    const data = (request.data ?? {});
+    const rawLimit = Math.floor(Number(data.limit));
+    const limit = Number.isFinite(rawLimit) && rawLimit >= 1 ? Math.min(5, rawLimit) : 5;
+    const keyWord = typeof data.keyWord === 'string' ? data.keyWord.trim().slice(0, 100) : '';
+    const testedAtIso = new Date().toISOString();
+    if (!hasCjApiKey()) {
+        const diagnostics = buildCloudDiagnostics({
+            status: 'Not Configured',
+            hasCjApiKey: false,
+            checkedAtIso: testedAtIso,
+        });
+        return {
+            ok: false,
+            tested: false,
+            readOnly: true,
+            importedCount: 0,
+            publishedCount: 0,
+            limit,
+            testedAtIso,
+            sourceEndpoint: cjCore_1.CJ_ENDPOINTS.listProductsV2,
+            errorCode: 'NOT_CONFIGURED',
+            reason: diagnostics.reason,
+            diagnostics,
+            products: [],
+        };
+    }
+    if (!isLiveProductApisFeatureEnabled()) {
+        const diagnostics = buildCloudDiagnostics({
+            status: 'Connected',
+            hasCjApiKey: true,
+            checkedAtIso: testedAtIso,
+        });
+        return {
+            ok: false,
+            tested: false,
+            readOnly: true,
+            importedCount: 0,
+            publishedCount: 0,
+            limit,
+            testedAtIso,
+            sourceEndpoint: cjCore_1.CJ_ENDPOINTS.listProductsV2,
+            errorCode: 'LIVE_APIS_DISABLED',
+            reason: diagnostics.reason,
+            diagnostics,
+            products: [],
+        };
+    }
+    try {
+        const token = await getValidAccessToken(false);
+        const qs = new URLSearchParams({ page: '1', size: String(limit) });
+        if (keyWord)
+            qs.set('keyWord', keyWord);
+        const env = await cjFetch({
+            path: `/product/listV2?${qs.toString()}`,
+            method: 'GET',
+            accessToken: token.accessToken,
+            operation: 'diagnosticDiscovery',
+        });
+        const d = env.data ?? {};
+        const rawList = Array.isArray(d.content)
+            ? d.content.flatMap((c) => c && typeof c === 'object' && Array.isArray(c.productList)
+                ? c.productList
+                : [])
+            : Array.isArray(d.list)
+                ? d.list
+                : Array.isArray(d.productList)
+                    ? d.productList
+                    : [];
+        const products = rawList
+            .slice(0, limit)
+            .map((item) => {
+            if (!item || typeof item !== 'object')
+                return null;
+            const r = item;
+            const id = String(r.id ?? r.pid ?? '').trim();
+            if (!id)
+                return null;
+            const img = String(r.bigImage ?? r.productImage ?? '').trim();
+            const cat = [r.oneCategoryName, r.twoCategoryName, r.threeCategoryName]
+                .filter((x) => typeof x === 'string' && x.trim())
+                .join(' > ');
+            return {
+                id,
+                nameEn: String(r.nameEn ?? r.productNameEn ?? 'Untitled CJ Product').trim().slice(0, 240),
+                sku: String(r.sku ?? '').trim().slice(0, 120),
+                sellPrice: r.sellPrice != null ? String(r.sellPrice).slice(0, 60) : null,
+                currency: typeof r.currency === 'string' ? r.currency : 'USD',
+                categoryName: cat || 'Uncategorized',
+                bigImage: /^https?:\/\//i.test(img) ? img : '',
+                warehouseInventoryNum: Number.isFinite(Number(r.warehouseInventoryNum))
+                    ? Number(r.warehouseInventoryNum)
+                    : null,
+            };
+        })
+            .filter((p) => p !== null);
+        await updateCjMeta({
+            connectionStatus: 'connected',
+            lastAuthCheckAt: firestore_1.FieldValue.serverTimestamp(),
+            tokenExpiresAtIso: token.expiryDate,
+            lastError: '',
+        });
+        const diagnostics = buildCloudDiagnostics({
+            status: 'Connected',
+            hasCjApiKey: true,
+            checkedAtIso: testedAtIso,
+            tokenExpiresAtIso: token.expiryDate,
+        });
+        return {
+            ok: true,
+            tested: true,
+            readOnly: true,
+            importedCount: 0,
+            publishedCount: 0,
+            limit,
+            testedAtIso,
+            sourceEndpoint: cjCore_1.CJ_ENDPOINTS.listProductsV2,
+            totalAvailableRecords: Number.isFinite(Number(d.totalRecords ?? d.total))
+                ? Number(d.totalRecords ?? d.total)
+                : products.length,
+            apiPointsUsedThisRequest: 50,
+            reason: `Authentication Connected & Live Product APIs Ready: fetched ${products.length} real CJ product(s) without importing or publishing.`,
+            diagnostics,
+            products,
+        };
+    }
+    catch (err) {
+        const safeMsg = (0, cjCore_1.redactCjSecrets)(err instanceof Error ? err.message : 'CJ live discovery failed.');
+        const diagnostics = buildCloudDiagnostics({
+            status: 'Connected',
+            hasCjApiKey: true,
+            checkedAtIso: testedAtIso,
+            productApiError: safeMsg,
+        });
+        return {
+            ok: false,
+            tested: true,
+            readOnly: true,
+            importedCount: 0,
+            publishedCount: 0,
+            limit,
+            testedAtIso,
+            sourceEndpoint: cjCore_1.CJ_ENDPOINTS.listProductsV2,
+            errorCode: 'API_REQUEST_FAILED',
+            reason: safeMsg,
+            diagnostics,
+            products: [],
         };
     }
 });

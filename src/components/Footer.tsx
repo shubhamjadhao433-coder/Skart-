@@ -26,10 +26,6 @@ export function Footer() {
               Curated everyday essentials across electronics, fashion, footwear, beauty, home, toys,
               and lifestyle goods.
             </p>
-            <p className="mt-4 text-xs leading-relaxed text-gray-400">
-              Demo catalog storefront. External supplier and payment integrations are optional and
-              currently disabled — no real orders or payments are processed.
-            </p>
           </div>
 
           {/* Categories */}
@@ -112,7 +108,7 @@ export function Footer() {
 
         <div className="mt-12 flex flex-col items-start justify-between gap-4 border-t border-gray-800 pt-6 text-xs text-gray-400 sm:flex-row sm:items-center">
           <p>&copy; {new Date().getFullYear()} SKART. All rights reserved.</p>
-          <p>Demo products only — external supplier &amp; payment integrations are disabled until configured.</p>
+          <p>Transparent pricing, delivery timelines, and Cash on Delivery checks on every order.</p>
         </div>
       </div>
     </footer>

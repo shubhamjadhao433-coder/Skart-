@@ -50,6 +50,12 @@ import {
   fetchCjReachableCountriesNormalized,
 } from './src/services/suppliers/adapters/cjdropshippingAdapter.ts';
 import { isAllowedCjImageUrl } from './src/services/suppliers/cjProductImport.ts';
+import {
+  clampDiagnosticDiscoveryLimit,
+  evaluateCjLiveDiagnostics,
+  resolveCjFeatureFlags,
+  type CjLiveDiagnosticsSnapshot,
+} from './src/services/suppliers/cjDiagnostics.ts';
 import { SupplierIntegrationError } from './src/services/suppliers/errors.ts';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -144,6 +150,52 @@ let lastCjAuthState: {
   tokenExpiresAtIso: '',
   message: 'CJ authentication has not been tested yet.',
 };
+let lastProductApiError = '';
+
+function buildServerCjDiagnosticsSnapshot(): CjLiveDiagnosticsSnapshot {
+  const flags = resolveCjFeatureFlags(process.env);
+  const authState = !flags.hasCjApiKey
+    ? 'not_configured'
+    : lastCjAuthState.status === 'Connected'
+      ? 'connected'
+      : lastCjAuthState.status === 'Authentication Failed'
+        ? 'failed'
+        : 'not_tested';
+
+  return evaluateCjLiveDiagnostics({
+    hasCjApiKey: flags.hasCjApiKey,
+    liveProductApisFeatureEnabled: flags.liveProductApisFeatureEnabled,
+    enableCjWebhooks: flags.enableCjWebhooks,
+    authState,
+    lastAuthError: lastCjAuthState.status === 'Authentication Failed' ? lastCjAuthState.message : null,
+    lastProductApiError: lastProductApiError || null,
+    checkedAtIso: lastCjAuthState.checkedAtIso,
+    tokenExpiresAtIso: lastCjAuthState.tokenExpiresAtIso || undefined,
+  });
+}
+
+function assertLiveProductApisEnabled(res: Response, sourceEndpoint: string): boolean {
+  const flags = resolveCjFeatureFlags(process.env);
+  if (!flags.hasCjApiKey) {
+    res.status(503).json({
+      errorCode: 'NOT_CONFIGURED',
+      error: 'Configuration Missing: CJ_API_KEY is not configured in server secrets.',
+      sourceEndpoint,
+    });
+    return false;
+  }
+  if (!flags.liveProductApisFeatureEnabled) {
+    res.status(503).json({
+      errorCode: 'LIVE_APIS_DISABLED',
+      error:
+        flags.disableReason ??
+        'Live Product APIs Disabled: explicitly disabled by server feature flag.',
+      sourceEndpoint,
+    });
+    return false;
+  }
+  return true;
+}
 
 interface VerifiedAdminRequest extends Request {
   adminUid?: string;
@@ -261,13 +313,12 @@ async function getValidServerCjAccessToken(): Promise<{
   };
 }
 
-async function runServerCjAuthCheck(): Promise<{
-  status: CjConnectionLabel;
-  errorCode?: 'NOT_CONFIGURED';
-  message: string;
-  checkedAtIso: string;
-  tokenExpiresAtIso?: string;
-}> {
+async function runServerCjAuthCheck(): Promise<
+  CjLiveDiagnosticsSnapshot & {
+    errorCode?: 'NOT_CONFIGURED';
+    message: string;
+  }
+> {
   const checkedAtIso = new Date().toISOString();
 
   try {
@@ -284,12 +335,12 @@ async function runServerCjAuthCheck(): Promise<{
       tokenExpiresAtIso: token.tokenExpiresAtIso,
       message,
     };
+    lastProductApiError = '';
+    const diagnostics = buildServerCjDiagnosticsSnapshot();
     // NEVER return apiKey, accessToken, refreshToken, or openId to the browser.
     return {
-      status: 'Connected',
+      ...diagnostics,
       message,
-      checkedAtIso,
-      tokenExpiresAtIso: token.tokenExpiresAtIso,
     };
   } catch (err) {
     const status = mapCjAuthErrorToStatusLabel(err);
@@ -307,11 +358,11 @@ async function runServerCjAuthCheck(): Promise<{
       tokenExpiresAtIso: '',
       message,
     };
+    const diagnostics = buildServerCjDiagnosticsSnapshot();
     return {
-      status,
+      ...diagnostics,
       ...(errorCode ? { errorCode } : {}),
       message,
-      checkedAtIso,
     };
   }
 }
@@ -333,27 +384,22 @@ async function startServer(): Promise<void> {
   app.disable('x-powered-by');
   app.use(express.json({ limit: '64kb' }));
 
-  // Admin-only CJ authentication status (never exposes secrets or tokens)
+  // Admin-only CJ authentication & live product API diagnostics (never exposes secrets or tokens)
   app.get('/api/cj/status', verifyAdminBearer, (_req: Request, res: Response) => {
-    const hasSecret = Boolean(process.env.CJ_API_KEY?.trim());
-    if (!hasSecret) {
-      res.json({
-        status: 'Not Configured',
-        errorCode: 'NOT_CONFIGURED',
-        checkedAtIso: lastCjAuthState.checkedAtIso,
-        tokenExpiresAtIso: '',
-        message: 'CJ_API_KEY is not configured in server secrets.',
-      });
-      return;
-    }
+    const diagnostics = buildServerCjDiagnosticsSnapshot();
+    const message =
+      !diagnostics.hasCjApiKey
+        ? 'Configuration Missing: CJ_API_KEY is not configured in server secrets.'
+        : !diagnostics.liveProductApisEnabled
+          ? diagnostics.reason
+          : diagnostics.checkedAtIso
+            ? lastCjAuthState.message
+            : diagnostics.reason;
+
     res.json({
-      status: lastCjAuthState.status,
-      ...(lastCjAuthState.errorCode ? { errorCode: lastCjAuthState.errorCode } : {}),
-      checkedAtIso: lastCjAuthState.checkedAtIso,
-      ...(lastCjAuthState.tokenExpiresAtIso ? { tokenExpiresAtIso: lastCjAuthState.tokenExpiresAtIso } : {}),
-      message: lastCjAuthState.checkedAtIso
-        ? lastCjAuthState.message
-        : 'CJ_API_KEY detected on server. Click Test CJ Connection to verify live authentication.',
+      ...diagnostics,
+      ...(!diagnostics.hasCjApiKey ? { errorCode: 'NOT_CONFIGURED' as const } : {}),
+      message,
     });
   });
 
@@ -363,8 +409,140 @@ async function startServer(): Promise<void> {
     res.json(result);
   });
 
+  // Admin-only safe live product discovery diagnostic test (max 5 real CJ products, NO import/publish)
+  app.post('/api/cj/diagnostic/discovery-test', verifyAdminBearer, async (req: Request, res: Response) => {
+    const body = (req.body ?? {}) as { keyWord?: unknown; limit?: unknown };
+    const limit = clampDiagnosticDiscoveryLimit(body.limit);
+    const keyWord = typeof body.keyWord === 'string' ? body.keyWord.trim().slice(0, 100) : '';
+    const flags = resolveCjFeatureFlags(process.env);
+    const testedAtIso = new Date().toISOString();
+
+    if (!flags.hasCjApiKey) {
+      const diagnostics = buildServerCjDiagnosticsSnapshot();
+      res.json({
+        ok: false,
+        tested: false,
+        readOnly: true,
+        importedCount: 0,
+        publishedCount: 0,
+        limit,
+        testedAtIso,
+        sourceEndpoint: CJ_ENDPOINTS.listProductsV2,
+        errorCode: 'NOT_CONFIGURED',
+        reason: 'Configuration Missing: CJ_API_KEY is not configured in server secrets.',
+        diagnostics,
+        products: [],
+      });
+      return;
+    }
+
+    if (!flags.liveProductApisFeatureEnabled) {
+      const diagnostics = buildServerCjDiagnosticsSnapshot();
+      res.json({
+        ok: false,
+        tested: false,
+        readOnly: true,
+        importedCount: 0,
+        publishedCount: 0,
+        limit,
+        testedAtIso,
+        sourceEndpoint: CJ_ENDPOINTS.listProductsV2,
+        errorCode: 'LIVE_APIS_DISABLED',
+        reason:
+          flags.disableReason ??
+          'Live Product APIs Disabled: disabled by server feature flag.',
+        diagnostics,
+        products: [],
+      });
+      return;
+    }
+
+    try {
+      const token = await getValidServerCjAccessToken();
+      await waitForCjRateLimitSlot();
+      const data = await fetchCjProductListNormalized({
+        accessToken: token.accessToken,
+        query: {
+          page: 1,
+          size: limit,
+          ...(keyWord ? { keyWord } : {}),
+        },
+      });
+      sessionApiPointsConsumed += CJ_LIST_V2_POINTS_PER_REQUEST;
+      lastProductApiError = '';
+      lastCjAuthState = {
+        status: 'Connected',
+        checkedAtIso: testedAtIso,
+        tokenExpiresAtIso: token.tokenExpiresAtIso,
+        message: `Verified auth and live discovery (${Math.min(limit, data.items.length)} product(s) fetched, read-only).`,
+      };
+      const diagnostics = buildServerCjDiagnosticsSnapshot();
+      const safeProducts = data.items.slice(0, limit).map((item) => ({
+        id: item.id,
+        nameEn: item.nameEn,
+        sku: item.sku,
+        sellPrice: item.sellPrice,
+        currency: item.currency ?? 'USD',
+        categoryName:
+          [item.oneCategoryName, item.twoCategoryName, item.threeCategoryName]
+            .filter(Boolean)
+            .join(' > ') || 'Uncategorized',
+        bigImage: item.bigImage,
+        warehouseInventoryNum: item.warehouseInventoryNum,
+      }));
+
+      res.json({
+        ok: true,
+        tested: true,
+        readOnly: true,
+        importedCount: 0,
+        publishedCount: 0,
+        limit,
+        testedAtIso,
+        sourceEndpoint: CJ_ENDPOINTS.listProductsV2,
+        totalAvailableRecords: data.totalRecords,
+        apiPointsUsedThisRequest: CJ_LIST_V2_POINTS_PER_REQUEST,
+        sessionApiPointsConsumed,
+        reason: `Authentication Connected & Live Product APIs Ready: fetched ${safeProducts.length} real CJ product(s) without importing or publishing.`,
+        diagnostics,
+        products: safeProducts,
+      });
+    } catch (err) {
+      const code = err instanceof SupplierIntegrationError ? err.code : 'SERVER_ERROR';
+      const safeMessage = redactCjSecrets(
+        err instanceof Error ? err.message : 'CJ live product discovery request failed.'
+      );
+      lastProductApiError = safeMessage;
+      if (code === 'INVALID_CREDENTIALS' || code === 'NOT_CONFIGURED') {
+        lastCjAuthState = {
+          status: mapCjAuthErrorToStatusLabel(err),
+          ...(code === 'NOT_CONFIGURED' ? { errorCode: 'NOT_CONFIGURED' as const } : {}),
+          checkedAtIso: testedAtIso,
+          tokenExpiresAtIso: '',
+          message: safeMessage,
+        };
+      }
+      const diagnostics = buildServerCjDiagnosticsSnapshot();
+      res.json({
+        ok: false,
+        tested: true,
+        readOnly: true,
+        importedCount: 0,
+        publishedCount: 0,
+        limit,
+        testedAtIso,
+        sourceEndpoint: CJ_ENDPOINTS.listProductsV2,
+        errorCode: code,
+        reason: safeMessage,
+        diagnostics,
+        products: [],
+      });
+    }
+  });
+
   // Admin-only CJ API V2.0 category retrieval (Phase 5A: categories only, no product import)
   app.get('/api/cj/categories', verifyAdminBearer, async (req: Request, res: Response) => {
+    if (!assertLiveProductApisEnabled(res, CJ_ENDPOINTS.getCategory)) return;
     const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
     const nowMs = Date.now();
 
@@ -402,6 +580,7 @@ async function startServer(): Promise<void> {
         tokenExpiresAtIso: token.tokenExpiresAtIso,
         message: `Connected via official CJdropshipping API V2.0 (${categories.length} categories fetched).`,
       };
+      lastProductApiError = '';
 
       res.json({
         sourceEndpoint: CJ_ENDPOINTS.getCategory,
@@ -417,6 +596,7 @@ async function startServer(): Promise<void> {
       const safeMessage = redactCjSecrets(
         err instanceof Error ? err.message : 'Unable to fetch CJ categories.'
       );
+      lastProductApiError = safeMessage;
       const httpStatus =
         code === 'NOT_CONFIGURED'
           ? 503
@@ -438,6 +618,7 @@ async function startServer(): Promise<void> {
 
   // Admin-only CJ API V2.0 product listing (Phase 5B: browse only, 50 points/uncached call)
   app.get('/api/cj/products', verifyAdminBearer, async (req: Request, res: Response) => {
+    if (!assertLiveProductApisEnabled(res, CJ_ENDPOINTS.listProductsV2)) return;
     const validation = validateCjProductListQuery(req.query as Record<string, unknown>);
     if (!validation.ok) {
       res.status(400).json({
@@ -505,8 +686,8 @@ async function startServer(): Promise<void> {
       const fetchedAtIso = new Date(fetchedAtMs).toISOString();
       sessionApiPointsConsumed += CJ_LIST_V2_POINTS_PER_REQUEST;
 
-      // Keep cache bounded to 40 distinct queries
-      if (cachedCjProductLists.size >= 40) {
+      // Keep cache bounded to 100 distinct queries
+      if (cachedCjProductLists.size >= 100) {
         const oldestKey = cachedCjProductLists.keys().next().value;
         if (oldestKey) cachedCjProductLists.delete(oldestKey);
       }
@@ -517,6 +698,7 @@ async function startServer(): Promise<void> {
     inFlightProductListRequests.set(cacheKey, requestPromise);
     try {
       const result = await requestPromise;
+      lastProductApiError = '';
       res.json({
         sourceEndpoint: CJ_ENDPOINTS.listProductsV2,
         fetchedAtIso: result.fetchedAtIso,
@@ -531,6 +713,7 @@ async function startServer(): Promise<void> {
       const safeMessage = redactCjSecrets(
         err instanceof Error ? err.message : 'Unable to fetch CJ products.'
       );
+      lastProductApiError = safeMessage;
       const httpStatus =
         code === 'NOT_CONFIGURED'
           ? 503
@@ -553,6 +736,7 @@ async function startServer(): Promise<void> {
 
   // Admin-only CJ API V2.0 product details (Phase 5C: POST /product/productDetail/query, read-only preview)
   app.post('/api/cj/products/:productId/details', verifyAdminBearer, async (req: Request, res: Response) => {
+    if (!assertLiveProductApisEnabled(res, CJ_ENDPOINTS.productDetailQuery)) return;
     const idCheck = validateCjProductId(req.params.productId);
     if (!idCheck.ok) {
       res.status(400).json({
@@ -655,6 +839,7 @@ async function startServer(): Promise<void> {
     inFlightProductDetailRequests.set(productId, requestPromise);
     try {
       const result = await requestPromise;
+      lastProductApiError = '';
       res.json({
         sourceEndpoint: CJ_ENDPOINTS.productDetailQuery,
         fetchedAtIso: result.fetchedAtIso,
@@ -667,6 +852,7 @@ async function startServer(): Promise<void> {
       const safeMessage = redactCjSecrets(
         err instanceof Error ? err.message : 'Unable to fetch CJ product details.'
       );
+      lastProductApiError = safeMessage;
       const httpStatus =
         code === 'NOT_CONFIGURED'
           ? 503
@@ -689,6 +875,7 @@ async function startServer(): Promise<void> {
 
   // Admin-only CJ API V2.0 variants (Phase 5C: GET /product/variant/query, read-only preview)
   app.get('/api/cj/products/:productId/variants', verifyAdminBearer, async (req: Request, res: Response) => {
+    if (!assertLiveProductApisEnabled(res, CJ_ENDPOINTS.queryVariants)) return;
     const idCheck = validateCjProductId(req.params.productId);
     if (!idCheck.ok) {
       res.status(400).json({
@@ -788,6 +975,7 @@ async function startServer(): Promise<void> {
     inFlightVariantRequests.set(cacheKey, requestPromise);
     try {
       const result = await requestPromise;
+      lastProductApiError = '';
       res.json({
         sourceEndpoint: CJ_ENDPOINTS.queryVariants,
         fetchedAtIso: result.fetchedAtIso,
@@ -801,6 +989,7 @@ async function startServer(): Promise<void> {
       const safeMessage = redactCjSecrets(
         err instanceof Error ? err.message : 'Unable to fetch CJ product variants.'
       );
+      lastProductApiError = safeMessage;
       const httpStatus =
         code === 'NOT_CONFIGURED'
           ? 503
@@ -913,6 +1102,7 @@ async function startServer(): Promise<void> {
     inFlightInventoryRequests.set(cacheKey, requestPromise);
     try {
       const result = await requestPromise;
+      lastProductApiError = '';
       res.json({
         sourceEndpoint,
         fetchedAtIso: result.fetchedAtIso,
@@ -927,6 +1117,7 @@ async function startServer(): Promise<void> {
       const safeMessage = redactCjSecrets(
         err instanceof Error ? err.message : 'Unable to fetch CJ inventory.'
       );
+      lastProductApiError = safeMessage;
       const httpStatus =
         code === 'NOT_CONFIGURED'
           ? 503
@@ -951,6 +1142,7 @@ async function startServer(): Promise<void> {
 
   // Phase 5D-A: Admin-only CJ inventory by Product ID (GET /product/stock/getInventoryByPid)
   app.get('/api/cj/products/:productId/inventory', verifyAdminBearer, async (req: Request, res: Response) => {
+    if (!assertLiveProductApisEnabled(res, CJ_ENDPOINTS.getInventoryByPid)) return;
     const idCheck = validateCjProductId(req.params.productId);
     if (!idCheck.ok) {
       res.status(400).json({
@@ -980,6 +1172,7 @@ async function startServer(): Promise<void> {
 
   // Phase 5D-B: Admin-only CJ inventory by Variant ID (GET /product/stock/queryByVid)
   app.get('/api/cj/variants/:variantId/inventory', verifyAdminBearer, async (req: Request, res: Response) => {
+    if (!assertLiveProductApisEnabled(res, CJ_ENDPOINTS.queryStockByVid)) return;
     const idCheck = validateCjProductId(req.params.variantId);
     if (!idCheck.ok) {
       res.status(400).json({
@@ -1020,6 +1213,7 @@ async function startServer(): Promise<void> {
 
   // Phase 5D-C: Admin-only CJ inventory by SKU (GET /product/stock/queryBySku)
   app.get('/api/cj/inventory/by-sku/:sku', verifyAdminBearer, async (req: Request, res: Response) => {
+    if (!assertLiveProductApisEnabled(res, CJ_ENDPOINTS.queryStockBySku)) return;
     const skuCheck = validateCjSku(req.params.sku);
     if (!skuCheck.ok) {
       res.status(400).json({
@@ -1394,6 +1588,7 @@ async function startServer(): Promise<void> {
   // Reuses existing server caches & rate limiter; never exposes CJ_API_KEY or tokens.
   // Does NOT publish products, submit orders, or set SKART sellingPrice.
   app.post('/api/cj/products/:productId/import', verifyAdminBearer, async (req: Request, res: Response) => {
+    if (!assertLiveProductApisEnabled(res, CJ_ENDPOINTS.productDetailQuery)) return;
     const idCheck = validateCjProductId(req.params.productId);
     if (!idCheck.ok) {
       res.status(400).json({

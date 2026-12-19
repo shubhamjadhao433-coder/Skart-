@@ -4,6 +4,14 @@ import type {
   CjShippingVerificationStatus,
   InventoryAvailabilityStatus,
 } from './cjDropshippingClient.ts';
+import {
+  calculateRuleBasedPrice,
+  calculateVariantPricingBreakdown,
+  type AdminPricingRulesState,
+  type PricingFormulaBreakdown,
+  type VariantPricingBreakdown,
+} from '../../utils/pricingRules.ts';
+import { isValidExchangeRate } from '../currencyConversionService.ts';
 
 export type CjImportStatus =
   | 'IMPORTING'
@@ -175,6 +183,10 @@ export interface CjImportPlanInput {
   inventoryHints?: VerifiedInventoryHint[];
   shippingHints?: VerifiedShippingHint[];
   existingVariantSellingPrices?: Record<string, number | null>;
+  /** Optional admin pricing rules for centralized USD -> INR cost & landed preview (never overwrites existing prices). */
+  pricingRules?: AdminPricingRulesState;
+  shippingCostInr?: number | null;
+  shippingCostUsd?: number | null;
 }
 
 export interface CjImportPlanResult {
@@ -197,6 +209,8 @@ export interface CjImportPlanResult {
   mappingDoc?: PlannedProductSupplierMappingDoc;
   variantDocs: PlannedProductVariantDoc[];
   imageAttribution: SourceImageAttribution[];
+  pricingPreview?: PricingFormulaBreakdown;
+  variantPricingPreviews?: Record<string, VariantPricingBreakdown>;
 }
 
 function sanitizeIdPart(raw: string, maxLen: number): string {
@@ -758,6 +772,44 @@ export function planCjProductImport(input: CjImportPlanInput): CjImportPlanResul
     isActive: false,
   };
 
+  const pricingPreview = input.pricingRules
+    ? calculateRuleBasedPrice({
+        supplierCostUsd: minSupplierCostUsd > 0 ? minSupplierCostUsd : null,
+        verifiedShippingCostInr: input.shippingCostInr,
+        verifiedShippingCostUsd: input.shippingCostUsd,
+        categoryId: resolvedCategoryId,
+        productId: effectiveProductId,
+        existingSellingPrice: isUpdate ? sellingPrice : undefined,
+        existingCompareAtPrice: isUpdate ? compareAtPrice : undefined,
+        rules: input.pricingRules,
+      })
+    : undefined;
+
+  if (input.pricingRules && !isValidExchangeRate(input.pricingRules.usdToInrRate)) {
+    warnings.push(
+      'USD to INR exchange rate is missing or invalid; automatic INR pricing calculation is blocked until configured in Admin Pricing Rules.'
+    );
+  }
+
+  const variantPricingPreviews: Record<string, VariantPricingBreakdown> | undefined =
+    input.pricingRules
+      ? Object.fromEntries(
+          variantDocs.map((vd) => [
+            vd.variantId,
+            calculateVariantPricingBreakdown({
+              supplierCost: vd.supplierCost,
+              currency: vd.currency,
+              categoryId: resolvedCategoryId,
+              productSellingPriceInr: isUpdate ? sellingPrice : pricingPreview?.sellingPrice ?? 0,
+              variantSellingPriceInr: vd.sellingPrice,
+              verifiedShippingCostInr: input.shippingCostInr,
+              verifiedShippingCostUsd: input.shippingCostUsd,
+              rules: input.pricingRules!,
+            }),
+          ])
+        )
+      : undefined;
+
   return {
     ok: true,
     status: importStatus,
@@ -772,6 +824,8 @@ export function planCjProductImport(input: CjImportPlanInput): CjImportPlanResul
     mappingDoc,
     variantDocs,
     imageAttribution: imageAttribution.slice(0, 20),
+    ...(pricingPreview ? { pricingPreview } : {}),
+    ...(variantPricingPreviews ? { variantPricingPreviews } : {}),
   };
 }
 

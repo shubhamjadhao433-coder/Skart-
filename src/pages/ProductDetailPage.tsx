@@ -53,7 +53,7 @@ export function ProductDetailPage({ slug }: { slug: string }) {
       <div className="mx-auto max-w-3xl px-4 py-20 text-center">
         <h1 className="font-heading text-2xl font-bold text-[#111827]">Product not found</h1>
         <p className="mt-2 text-sm text-gray-600">
-          This item may have been removed or renamed in the demo catalog.
+          This item may have been removed or is no longer available in the catalogue.
         </p>
         <button
           type="button"
@@ -328,7 +328,7 @@ export function ProductDetailPage({ slug }: { slug: string }) {
                     Estimated delivery to {location.city} ({location.pincode}): {deliveryWindow}
                   </p>
                   <p className="mt-0.5 text-gray-600">
-                    Demo product · Planned channel: {product.fulfilmentSummary.fulfilmentTypeLabel} ({product.fulfilmentSummary.partnerLabel}). Live supplier sync is currently disabled.
+                    Fulfilment: {product.fulfilmentSummary.fulfilmentTypeLabel} ({product.fulfilmentSummary.partnerLabel}).
                     {product.fulfilmentSummary.freeDeliveryEligible
                       ? ' Free standard delivery included.'
                       : ` Standard delivery charge ${formatInr(product.fulfilmentSummary.shippingChargeInr)} (free on orders ₹999+).`}

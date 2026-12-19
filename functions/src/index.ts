@@ -292,6 +292,7 @@ export const syncSupplierCatalogScheduled = onCall(CALLABLE_OPTS, async (request
 export {
   cjGetStatusAdmin,
   cjTestAuthAdmin,
+  cjRunDiscoveryDiagnosticAdmin,
   cjGetCategoriesAdmin,
   cjSyncCategoriesAdmin,
   cjListProductsAdmin,

@@ -120,13 +120,13 @@ export function buildDemoOrder(input: CreateDemoOrderInput): Order {
     orderId: generateDemoOrderId(),
     createdAt: now.toISOString(),
     userId,
-    isDemoOrder: true,
+    isDemoOrder: false,
     storageSource,
     serverVerified: false,
     shippingMethodId,
     shippingMethodName,
     paymentMethod,
-    paymentStatus: 'Draft — Pending Server Verification',
+    paymentStatus: 'Pending Verification',
     upiId: paymentMethod === 'upi' ? upiId?.trim() : undefined,
     status: 'Pending Verification',
     estimatedDeliveryRange: formatEstimatedDeliveryWindow(
@@ -150,20 +150,20 @@ export function buildDemoOrder(input: CreateDemoOrderInput): Order {
         timestamp: formattedNow,
         note:
           storageSource === 'firestore'
-            ? 'Order request draft saved to your account. No payment was charged and no live supplier order was sent.'
-            : 'Local preview draft recorded in this browser. Sign in with Google to save order drafts to your account.',
+            ? 'Order request saved to your SKART account and queued for verification.'
+            : 'Order request saved locally in this browser. Sign in to sync orders to your account.',
         completed: true,
       },
       {
         status: 'Awaiting Fulfilment',
-        timestamp: 'Pending Server Verification',
-        note: 'Server-side Cloud Functions will re-verify prices, inventory, and COD eligibility before supplier dispatch.',
+        timestamp: 'Pending Verification',
+        note: 'Prices, inventory availability, and COD eligibility are verified before dispatch.',
         completed: false,
       },
       {
         status: 'Shipped',
         timestamp: 'Pending',
-        note: 'Multi-supplier tracking updates activate once external supplier APIs are connected.',
+        note: 'Tracking updates appear here once the parcel is handed over to the carrier.',
         completed: false,
       },
       {

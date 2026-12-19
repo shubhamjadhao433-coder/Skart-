@@ -70,16 +70,17 @@ export interface Order {
   orderId: string;
   createdAt: string;
   userId?: string;
-  isDemoOrder: true;
+  isDemoOrder: boolean;
   storageSource?: 'firestore' | 'local';
   serverVerified?: boolean;
   shippingMethodId?: string;
   shippingMethodName?: string;
   paymentMethod: PaymentMethod;
   paymentStatus:
-    | 'Draft — Pending Server Verification'
-    | 'Pending Demo Verification'
-    | 'Cash on Delivery (Demo)';
+    | 'Pending Verification'
+    | 'Verified Paid'
+    | 'Cash on Delivery'
+    | 'Draft — Pending Server Verification';
   upiId?: string;
   status: OrderStatus;
   estimatedDeliveryRange: string;
