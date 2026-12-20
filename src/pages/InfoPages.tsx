@@ -37,8 +37,8 @@ export function AboutPage() {
             <p className="text-xs text-gray-600">Curated product categories</p>
           </div>
           <div>
-            <h2 className="font-heading text-2xl font-bold text-[#111827]">₹999</h2>
-            <p className="text-xs text-gray-600">Free standard delivery threshold</p>
+            <h2 className="font-heading text-2xl font-bold text-[#111827]">Verified</h2>
+            <p className="text-xs text-gray-600">Shipping &amp; fulfilment confirmed per item</p>
           </div>
           <div>
             <h2 className="font-heading text-2xl font-bold text-[#111827]">100%</h2>
@@ -317,7 +317,7 @@ export function ShippingPolicyPage() {
       sections={[
         {
           heading: '1. Delivery Charges',
-          body: 'Orders with a subtotal of ₹999 or above qualify for free standard delivery. Orders under ₹999 carry a flat ₹79 standard delivery fee (partner-specific fees are shown clearly before checkout).',
+          body: 'Shipping charges depend on the verified fulfilment partner, product weight, and destination PIN code. Free shipping is displayed only when explicitly verified for an item or shipping quote.',
         },
         {
           heading: '2. Domestic vs. Cross-Border Dispatch',

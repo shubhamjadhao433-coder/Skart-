@@ -86,6 +86,12 @@ export function TrackOrderPage() {
                   {formatInr(result.pricing.grandTotal)}
                 </p>
                 <p className="text-xs font-medium text-[#7C3AED]">{result.paymentStatus}</p>
+                {result.paymentId && (
+                  <p className="mt-1 font-mono text-[11px] text-gray-500">
+                    Ref: {result.paymentId}
+                    {result.razorpayPaymentId ? ` · ${result.razorpayPaymentId}` : ''}
+                  </p>
+                )}
               </div>
             </div>
 

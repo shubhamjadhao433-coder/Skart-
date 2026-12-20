@@ -34,6 +34,9 @@ export interface SupplierPartner {
   warehouse: SupplierWarehouse;
   returnWindowDays: number;
   active: boolean;
+  /** Marks reference/demo records so they are never treated as live verified suppliers. */
+  isDemoSupplier?: boolean;
+  verificationStatus?: 'verified' | 'unverified' | 'demo_reference';
 }
 
 export interface VariantSkuMapping {

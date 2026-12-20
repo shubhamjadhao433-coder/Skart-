@@ -102,11 +102,12 @@ export function createDefaultMarkupRule(): MarkupRuleConfig {
 }
 
 export function createDefaultAdminPricingRules(
-  nowIso: string = new Date().toISOString()
+  nowIso: string = ''
 ): AdminPricingRulesState {
   return {
     version: 1,
-    usdToInrRate: 85,
+    // Intentionally unconfigured (0): automatic pricing stays blocked until an admin saves a verified FX rate in Firestore.
+    usdToInrRate: 0,
     exchangeRateUpdatedAtIso: nowIso,
     assumeFreeShipping: false,
     defaultRule: createDefaultMarkupRule(),
@@ -558,101 +559,257 @@ export function unlockProductManualPrice(
   };
 }
 
-export function loadAdminPricingRules(
-  storage?: Pick<Storage, 'getItem'>
+/**
+ * In-memory reactive cache hydrated from centralized Firestore `/settings/pricing_rules`.
+ * Browser localStorage is NO LONGER used as the source of truth for pricing settings.
+ */
+let centralizedPricingRulesCache: AdminPricingRulesState = createDefaultAdminPricingRules('');
+const memorySubscribers = new Set<(rules: AdminPricingRulesState) => void>();
+
+export function normalizeAdminPricingRulesDoc(
+  raw: Record<string, unknown> | null | undefined
 ): AdminPricingRulesState {
-  const target = storage ?? (typeof localStorage !== 'undefined' ? localStorage : undefined);
-  const fallback = createDefaultAdminPricingRules();
-  if (!target) return fallback;
-  try {
-    const raw = target.getItem(ADMIN_PRICING_RULES_STORAGE_KEY);
-    if (!raw) return fallback;
-    const parsed = JSON.parse(raw) as Partial<AdminPricingRulesState>;
-    if (parsed?.version !== 1 || !parsed.defaultRule) return fallback;
-    const hasExplicitFxField = Object.prototype.hasOwnProperty.call(parsed, 'usdToInrRate');
-    return {
-      version: 1,
-      usdToInrRate: isValidExchangeRate(parsed.usdToInrRate)
-        ? parsed.usdToInrRate
-        : hasExplicitFxField
-          ? 0
-          : fallback.usdToInrRate,
-      exchangeRateUpdatedAtIso:
-        typeof parsed.exchangeRateUpdatedAtIso === 'string' && parsed.exchangeRateUpdatedAtIso
-          ? parsed.exchangeRateUpdatedAtIso
-          : fallback.exchangeRateUpdatedAtIso,
-      assumeFreeShipping: false,
-      defaultRule: {
-        ...fallback.defaultRule,
-        ...parsed.defaultRule,
-      },
-      categoryRules:
-        parsed.categoryRules && typeof parsed.categoryRules === 'object'
-          ? parsed.categoryRules
-          : {},
-      productOverrides:
-        parsed.productOverrides && typeof parsed.productOverrides === 'object'
-          ? parsed.productOverrides
-          : {},
-      lockedProductIds: Array.isArray(parsed.lockedProductIds)
-        ? parsed.lockedProductIds.filter((x): x is string => typeof x === 'string')
-        : [],
-    };
-  } catch {
-    return fallback;
-  }
+  const fallback = createDefaultAdminPricingRules('');
+  if (!raw || typeof raw !== 'object') return fallback;
+
+  const rawRule =
+    raw.defaultRule && typeof raw.defaultRule === 'object'
+      ? (raw.defaultRule as Partial<MarkupRuleConfig>)
+      : {};
+  const validModes: readonly PricingRuleMode[] = ['percentage', 'fixed', 'margin_floor'];
+  const validRoundings: readonly PricingRoundingRule[] = [
+    'none',
+    'nearest_1',
+    'nearest_9',
+    'nearest_99',
+  ];
+
+  const safeMode = validModes.includes(rawRule.mode as PricingRuleMode)
+    ? (rawRule.mode as PricingRuleMode)
+    : fallback.defaultRule.mode;
+  const safeRounding = validRoundings.includes(rawRule.roundingRule as PricingRoundingRule)
+    ? (rawRule.roundingRule as PricingRoundingRule)
+    : fallback.defaultRule.roundingRule;
+
+  return {
+    version: 1,
+    usdToInrRate: isValidExchangeRate(raw.usdToInrRate) ? Number(raw.usdToInrRate) : 0,
+    exchangeRateUpdatedAtIso:
+      typeof raw.exchangeRateUpdatedAtIso === 'string'
+        ? raw.exchangeRateUpdatedAtIso.slice(0, 64)
+        : '',
+    assumeFreeShipping: false,
+    defaultRule: {
+      mode: safeMode,
+      fixedMarkupInr: Math.max(0, Math.min(1_000_000, Number(rawRule.fixedMarkupInr ?? fallback.defaultRule.fixedMarkupInr) || 0)),
+      percentageMarkup: Math.max(0, Math.min(1000, Number(rawRule.percentageMarkup ?? fallback.defaultRule.percentageMarkup) || 0)),
+      minProfitMarginInr: Math.max(0, Math.min(1_000_000, Number(rawRule.minProfitMarginInr ?? fallback.defaultRule.minProfitMarginInr) || 0)),
+      minProfitMarginPct: Math.max(0, Math.min(80, Number(rawRule.minProfitMarginPct ?? fallback.defaultRule.minProfitMarginPct) || 0)),
+      shippingCostInr: Math.max(0, Math.min(100_000, Number(rawRule.shippingCostInr ?? fallback.defaultRule.shippingCostInr) || 0)),
+      otherCostsInr: Math.max(0, Math.min(100_000, Number(rawRule.otherCostsInr ?? fallback.defaultRule.otherCostsInr) || 0)),
+      compareAtBufferPct: Math.max(0, Math.min(300, Number(rawRule.compareAtBufferPct ?? fallback.defaultRule.compareAtBufferPct) || 0)),
+      roundingRule: safeRounding,
+    },
+    categoryRules:
+      raw.categoryRules && typeof raw.categoryRules === 'object' && !Array.isArray(raw.categoryRules)
+        ? (raw.categoryRules as Record<string, Partial<MarkupRuleConfig>>)
+        : {},
+    productOverrides:
+      raw.productOverrides &&
+      typeof raw.productOverrides === 'object' &&
+      !Array.isArray(raw.productOverrides)
+        ? (raw.productOverrides as Record<string, ProductPriceOverrideEntry>)
+        : {},
+    lockedProductIds: Array.isArray(raw.lockedProductIds)
+      ? Array.from(
+          new Set(raw.lockedProductIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0))
+        ).slice(0, 500)
+      : [],
+  };
 }
 
-function dispatchPricingRulesUpdated(): void {
+export function validatePricingRulesForSave(
+  rules: AdminPricingRulesState
+): { ok: boolean; error?: string } {
+  const fx = Number(rules.usdToInrRate);
+  if (!Number.isFinite(fx) || fx < 0 || fx > 10_000) {
+    return { ok: false, error: 'USD→INR exchange rate must be between 0 and 10,000.' };
+  }
+  const d = rules.defaultRule;
+  if (!['percentage', 'fixed', 'margin_floor'].includes(d.mode)) {
+    return { ok: false, error: 'Invalid markup rule mode.' };
+  }
+  if (!['none', 'nearest_1', 'nearest_9', 'nearest_99'].includes(d.roundingRule)) {
+    return { ok: false, error: 'Invalid price rounding rule.' };
+  }
+  if (d.minProfitMarginPct < 0 || d.minProfitMarginPct > 80) {
+    return { ok: false, error: 'Minimum profit margin (%) must be between 0 and 80.' };
+  }
+  if (d.shippingCostInr < 0 || d.otherCostsInr < 0 || d.fixedMarkupInr < 0 || d.minProfitMarginInr < 0) {
+    return { ok: false, error: 'Cost and markup values cannot be negative.' };
+  }
+  if (Object.keys(rules.categoryRules ?? {}).length > 50) {
+    return { ok: false, error: 'At most 50 category-specific pricing rules are supported.' };
+  }
+  if (Object.keys(rules.productOverrides ?? {}).length > 500) {
+    return { ok: false, error: 'At most 500 manual product price overrides are supported.' };
+  }
+  if ((rules.lockedProductIds ?? []).length > 500) {
+    return { ok: false, error: 'At most 500 locked product IDs are supported.' };
+  }
+  return { ok: true };
+}
+
+export function serializeAdminPricingRulesForFirestore(
+  rules: AdminPricingRulesState
+): Omit<AdminPricingRulesState, 'version'> & { version: 1 } {
+  const normalized = normalizeAdminPricingRulesDoc(rules as unknown as Record<string, unknown>);
+  const cleanCategoryRules: Record<string, Partial<MarkupRuleConfig>> = {};
+  for (const [catId, override] of Object.entries(normalized.categoryRules)) {
+    if (!override || typeof override !== 'object') continue;
+    const cleanOverride: Partial<MarkupRuleConfig> = {};
+    for (const [k, v] of Object.entries(override)) {
+      if (v !== undefined && v !== null) {
+        (cleanOverride as Record<string, unknown>)[k] = v;
+      }
+    }
+    if (Object.keys(cleanOverride).length > 0) {
+      cleanCategoryRules[catId] = cleanOverride;
+    }
+  }
+  const cleanOverrides: Record<string, ProductPriceOverrideEntry> = {};
+  for (const [pid, entry] of Object.entries(normalized.productOverrides)) {
+    if (!entry || typeof entry !== 'object') continue;
+    const sell = Math.max(0, Math.round(Number(entry.sellingPrice) || 0));
+    const compare = Math.max(sell, Math.round(Number(entry.compareAtPrice) || sell));
+    if (sell > 0) {
+      cleanOverrides[pid] = {
+        sellingPrice: sell,
+        compareAtPrice: compare,
+        locked: Boolean(entry.locked),
+        updatedAtIso:
+          typeof entry.updatedAtIso === 'string' && entry.updatedAtIso
+            ? entry.updatedAtIso.slice(0, 64)
+            : new Date().toISOString(),
+      };
+    }
+  }
+  return {
+    version: 1,
+    usdToInrRate: normalized.usdToInrRate,
+    exchangeRateUpdatedAtIso: normalized.exchangeRateUpdatedAtIso,
+    assumeFreeShipping: false,
+    defaultRule: normalized.defaultRule,
+    categoryRules: cleanCategoryRules,
+    productOverrides: cleanOverrides,
+    lockedProductIds: normalized.lockedProductIds,
+  };
+}
+
+function notifyPricingRulesSubscribers(): void {
+  const snapshot = centralizedPricingRulesCache;
+  for (const cb of memorySubscribers) {
+    cb(snapshot);
+  }
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent(SKART_PRICING_RULES_UPDATED_EVENT));
   }
 }
 
+export function getCachedAdminPricingRules(): AdminPricingRulesState {
+  return centralizedPricingRulesCache;
+}
+
+export function setCachedAdminPricingRules(rules: AdminPricingRulesState): void {
+  centralizedPricingRulesCache = normalizeAdminPricingRulesDoc(
+    rules as unknown as Record<string, unknown>
+  );
+  notifyPricingRulesSubscribers();
+}
+
+export function clearCachedAdminPricingRules(): void {
+  centralizedPricingRulesCache = createDefaultAdminPricingRules('');
+  notifyPricingRulesSubscribers();
+}
+
+/**
+ * Returns the centralized admin pricing rules hydrated from Firestore `/settings/pricing_rules`.
+ * When `storage` is explicitly passed (unit tests only), reads from that storage adapter.
+ */
+export function loadAdminPricingRules(
+  storage?: Pick<Storage, 'getItem'>
+): AdminPricingRulesState {
+  if (!storage) {
+    return centralizedPricingRulesCache;
+  }
+  const fallback = createDefaultAdminPricingRules('');
+  try {
+    const raw = storage.getItem(ADMIN_PRICING_RULES_STORAGE_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (parsed?.version !== 1 || !parsed.defaultRule) return fallback;
+    return normalizeAdminPricingRulesDoc(parsed);
+  } catch {
+    return fallback;
+  }
+}
+
+/**
+ * Updates the centralized in-memory pricing rules cache (hydrated/persisted via Firestore adminService).
+ * When `storage` is explicitly passed (unit tests only), writes to that storage adapter.
+ */
 export function saveAdminPricingRules(
   rules: AdminPricingRulesState,
   storage?: Pick<Storage, 'setItem'>
 ): void {
-  const target = storage ?? (typeof localStorage !== 'undefined' ? localStorage : undefined);
-  if (!target) return;
-  try {
-    target.setItem(ADMIN_PRICING_RULES_STORAGE_KEY, JSON.stringify(rules));
-    dispatchPricingRulesUpdated();
-  } catch {
-    // Ignore storage quota errors
+  const normalized = normalizeAdminPricingRulesDoc(
+    rules as unknown as Record<string, unknown>
+  );
+  if (storage) {
+    try {
+      storage.setItem(ADMIN_PRICING_RULES_STORAGE_KEY, JSON.stringify(normalized));
+    } catch {
+      // Ignore injected storage errors
+    }
+    return;
   }
+  centralizedPricingRulesCache = normalized;
+  notifyPricingRulesSubscribers();
 }
 
+/**
+ * Resets pricing rules back to safe unconfigured defaults (`usdToInrRate: 0`).
+ * Does NOT invent or hardcode a permanent FX rate.
+ */
 export function resetAdminPricingRules(
   storage?: Pick<Storage, 'removeItem'>
 ): AdminPricingRulesState {
-  const target = storage ?? (typeof localStorage !== 'undefined' ? localStorage : undefined);
-  if (target) {
+  const fresh = createDefaultAdminPricingRules('');
+  if (storage) {
     try {
-      target.removeItem(ADMIN_PRICING_RULES_STORAGE_KEY);
+      storage.removeItem(ADMIN_PRICING_RULES_STORAGE_KEY);
     } catch {
-      // Ignore storage errors
+      // Ignore injected storage errors
     }
+    return fresh;
   }
-  const fresh = createDefaultAdminPricingRules();
-  dispatchPricingRulesUpdated();
+  centralizedPricingRulesCache = fresh;
+  notifyPricingRulesSubscribers();
   return fresh;
 }
 
 export function subscribeAdminPricingRules(
   onUpdate: (rules: AdminPricingRulesState) => void
 ): () => void {
-  if (typeof window === 'undefined') return () => {};
-  const handleCustom = () => onUpdate(loadAdminPricingRules());
-  const handleStorage = (e: StorageEvent) => {
-    if (e.key === ADMIN_PRICING_RULES_STORAGE_KEY) {
-      onUpdate(loadAdminPricingRules());
-    }
-  };
-  window.addEventListener(SKART_PRICING_RULES_UPDATED_EVENT, handleCustom);
-  window.addEventListener('storage', handleStorage);
+  memorySubscribers.add(onUpdate);
+  const handleCustom = () => onUpdate(centralizedPricingRulesCache);
+  if (typeof window !== 'undefined') {
+    window.addEventListener(SKART_PRICING_RULES_UPDATED_EVENT, handleCustom);
+  }
   return () => {
-    window.removeEventListener(SKART_PRICING_RULES_UPDATED_EVENT, handleCustom);
-    window.removeEventListener('storage', handleStorage);
+    memorySubscribers.delete(onUpdate);
+    if (typeof window !== 'undefined') {
+      window.removeEventListener(SKART_PRICING_RULES_UPDATED_EVENT, handleCustom);
+    }
   };
 }

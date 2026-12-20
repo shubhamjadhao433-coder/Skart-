@@ -29,6 +29,7 @@ import {
   type AdminPricingRulesState,
 } from '../../utils/pricingRules';
 import {
+  registerRealCjSupplierInFirestore,
   saveAdminSupplier,
   saveAdminSupplierProductMapping,
   saveProductSupplierMappingDoc,
@@ -43,6 +44,11 @@ import {
 import { unifiedSupplierAdapters } from '../../services/suppliers';
 import type { CjLiveDiagnosticsSnapshot } from '../../services/suppliers/cjDiagnostics';
 import { getFrontendIntegrationStatuses } from '../../services/suppliers/integrationStatus';
+import { classifySupplierVerification } from '../../services/suppliers/supplierEligibility';
+import {
+  REAL_CJ_SUPPLIER_ID,
+  pickDefaultNonDemoSupplierId,
+} from '../../services/suppliers/supplierAssignment';
 import type {
   AdminApiLogRecord,
   AdminCategoryRecord,
@@ -126,6 +132,15 @@ export function AdminSuppliers({
   onNotify,
 }: AdminSuppliersProps) {
   const [activeTab, setActiveTab] = useState<SupplierTab>('suppliers');
+  const [pricingRules, setPricingRules] = useState<AdminPricingRulesState>(() =>
+    loadAdminPricingRules()
+  );
+
+  useEffect(() => {
+    return subscribeAdminPricingRules((updated) => setPricingRules(updated));
+  }, []);
+
+  const fxRateValid = isValidExchangeRate(pricingRules.usdToInrRate);
 
   const integrations = getFrontendIntegrationStatuses();
   const cjAuthBadge = cjDiagnostics
@@ -161,6 +176,30 @@ export function AdminSuppliers({
   const [isActive, setIsActive] = useState(false);
   const [supError, setSupError] = useState('');
   const [savingSup, setSavingSup] = useState(false);
+  const [registeringCj, setRegisteringCj] = useState(false);
+
+  const hasRealCjSupplierDoc = suppliers.some(
+    (s) => s.supplierId.trim().toLowerCase() === REAL_CJ_SUPPLIER_ID
+  );
+
+  const handleRegisterRealCj = async () => {
+    setRegisteringCj(true);
+    try {
+      await registerRealCjSupplierInFirestore(cjDiagnostics);
+      await onChanged();
+      onNotify(
+        'Registered official CJdropshipping supplier record (Prepaid only · unverified until live API check)',
+        'success'
+      );
+    } catch (err) {
+      onNotify(
+        err instanceof Error ? err.message : 'Unable to register CJdropshipping supplier.',
+        'error'
+      );
+    } finally {
+      setRegisteringCj(false);
+    }
+  };
 
   // Credential reference modal state
   const [credModal, setCredModal] = useState(false);
@@ -272,7 +311,14 @@ export function AdminSuppliers({
     setSavingSup(true);
     try {
       const id = editingSupId || `sup-${slugifyText(supName)}`;
-      const paymentMethods = supportsCod ? ['upi', 'cod'] : ['upi'];
+      const classification = classifySupplierVerification({
+        supplierId: id,
+        adapterKey,
+        integrationStatus: 'disabled_not_configured',
+        supportsCod,
+      });
+      const safeSupportsCod = classification.codAllowedBySupplier;
+      const paymentMethods = safeSupportsCod ? ['upi', 'cod'] : ['upi'];
       await saveAdminSupplier(
         {
           supplierId: id,
@@ -282,7 +328,7 @@ export function AdminSuppliers({
           status: supStatus,
           supportedCountries: Array.from(new Set(countries)),
           supportedPaymentMethods: paymentMethods,
-          supportsCod,
+          supportsCod: safeSupportsCod,
           warehouseCountry: warehouseCountry.trim().toUpperCase() || 'IN',
           isActive,
         },
@@ -309,7 +355,7 @@ export function AdminSuppliers({
   };
 
   const openCredModal = (supplierId?: string) => {
-    const chosenId = supplierId || suppliers[0]?.supplierId || '';
+    const chosenId = supplierId || pickDefaultNonDemoSupplierId(suppliers) || '';
     const existing = credMap.get(chosenId);
     setCredSupplierId(chosenId);
     setCredRef(existing?.credentialReference ?? '');
@@ -355,7 +401,7 @@ export function AdminSuppliers({
 
   const openCreateMapping = () => {
     setMapProductId(products[0]?.productId ?? '');
-    setMapSupplierId(suppliers[0]?.supplierId ?? '');
+    setMapSupplierId(pickDefaultNonDemoSupplierId(suppliers) || '');
     setMapSku('');
     setMapCost('');
     setMapCurrency('INR');
@@ -402,7 +448,7 @@ export function AdminSuppliers({
 
   const openRouteMappingModal = (existing?: AdminProductSupplierMapping) => {
     setRmProductId(existing?.skartProductId ?? products[0]?.productId ?? '');
-    setRmSupplierId(existing?.supplierId ?? suppliers[0]?.supplierId ?? '');
+    setRmSupplierId(existing?.supplierId ?? pickDefaultNonDemoSupplierId(suppliers));
     setRmSupProductId(existing?.supplierProductId ?? '');
     setRmSupVariantId(existing?.supplierVariantId ?? '');
     setRmSku(existing?.supplierSKU ?? '');
@@ -442,7 +488,7 @@ export function AdminSuppliers({
 
   const openInventoryModal = (existing?: AdminInventoryRecord) => {
     setInvProductId(existing?.skartProductId ?? products[0]?.productId ?? '');
-    setInvSupplierId(existing?.supplierId ?? suppliers[0]?.supplierId ?? '');
+    setInvSupplierId(existing?.supplierId ?? pickDefaultNonDemoSupplierId(suppliers));
     setInvSku(existing?.supplierSKU ?? '');
     setInvQty(String(existing?.availableQuantity ?? 0));
     setInvError('');
@@ -658,10 +704,44 @@ export function AdminSuppliers({
           </section>
 
           <section className="overflow-hidden rounded-2xl border border-gray-200 bg-white">
-            <div className="border-b border-gray-200 px-5 py-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-gray-200 px-5 py-4">
               <h2 className="font-heading text-base font-bold text-[#111827]">
                 Supplier Records ({suppliers.length})
               </h2>
+              <div className="flex flex-wrap items-center gap-3">
+                {!hasRealCjSupplierDoc && (
+                  <button
+                    type="button"
+                    disabled={registeringCj}
+                    onClick={() => void handleRegisterRealCj()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[#7C3AED] bg-[#F5F3FF] px-3 py-1.5 text-xs font-semibold text-[#5B21B6] hover:bg-purple-100 disabled:opacity-60"
+                  >
+                    <Globe className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>{registeringCj ? 'Registering…' : 'Register CJdropshipping Supplier'}</span>
+                  </button>
+                )}
+                {suppliers.length > 0 && (
+                  <p className="text-xs text-gray-600">
+                    {(() => {
+                      let verified = 0;
+                      let demo = 0;
+                      let unverified = 0;
+                      for (const s of suppliers) {
+                        const c = classifySupplierVerification({
+                          supplierId: s.supplierId,
+                          adapterKey: s.adapterKey,
+                          integrationStatus: s.integrationStatus,
+                          supportsCod: s.supportsCod,
+                        });
+                        if (c.isDemo) demo += 1;
+                        else if (c.isVerified) verified += 1;
+                        else unverified += 1;
+                      }
+                      return `${verified} verified · ${unverified} unverified/prepaid · ${demo} demo reference`;
+                    })()}
+                  </p>
+                )}
+              </div>
             </div>
             {suppliers.length === 0 ? (
               <div className="px-6 py-10 text-center text-sm text-gray-600">
@@ -682,55 +762,85 @@ export function AdminSuppliers({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-100">
-                    {suppliers.map((sup) => (
-                      <tr key={sup.supplierId} className="hover:bg-[#F9FAFB]">
-                        <td className="px-4 py-3">
-                          <p className="font-semibold text-[#111827]">{sup.supplierName}</p>
-                          <p className="font-mono text-[11px] text-gray-500">{sup.supplierId}</p>
-                        </td>
-                        <td className="px-4 py-3 text-xs font-medium text-gray-700">
-                          {sup.adapterKey}
-                        </td>
-                        <td className="px-4 py-3 text-xs text-gray-700">
-                          {sup.supportedCountries.join(', ') || sup.warehouseCountry}
-                        </td>
-                        <td className="px-4 py-3 text-xs font-semibold text-amber-700">
-                          {sup.integrationStatus.replace(/_/g, ' ')}
-                        </td>
-                        <td className="px-4 py-3 text-xs text-gray-700">
-                          {sup.supportsCod ? 'UPI, COD' : 'UPI only'}
-                        </td>
-                        <td className="px-4 py-3 text-xs">
-                          <span
-                            className={
-                              sup.isActive ? 'font-semibold text-emerald-700' : 'text-gray-500'
-                            }
-                          >
-                            {sup.isActive ? sup.status : 'disabled'}
-                          </span>
-                        </td>
-                        <td className="px-4 py-3">
-                          <div className="flex items-center justify-end gap-1.5">
-                            <button
-                              type="button"
-                              onClick={() => void handleToggleSupplier(sup)}
-                              className="rounded-lg p-1.5 text-gray-600 hover:bg-gray-100"
-                              title={sup.isActive ? 'Disable supplier' : 'Enable supplier'}
+                    {suppliers.map((sup) => {
+                      const cls = classifySupplierVerification({
+                        supplierId: sup.supplierId,
+                        adapterKey: sup.adapterKey,
+                        integrationStatus: sup.integrationStatus,
+                        supportsCod: sup.supportsCod,
+                      });
+                      const paymentLabel = cls.isCj
+                        ? 'Prepaid only (CJ COD disabled)'
+                        : cls.isDemo
+                          ? 'Demo — No COD'
+                          : !cls.isVerified
+                            ? 'Prepaid only (Unverified)'
+                            : cls.codAllowedBySupplier
+                              ? 'UPI, COD (Verified)'
+                              : 'UPI only';
+                      return (
+                        <tr key={sup.supplierId} className="hover:bg-[#F9FAFB]">
+                          <td className="px-4 py-3">
+                            <p className="font-semibold text-[#111827]">{sup.supplierName}</p>
+                            <p className="font-mono text-[11px] text-gray-500">{sup.supplierId}</p>
+                            <p
+                              className={`mt-0.5 text-[11px] font-semibold ${
+                                cls.isVerified && !cls.isDemo
+                                  ? 'text-emerald-700'
+                                  : cls.isDemo
+                                    ? 'text-red-700'
+                                    : 'text-amber-700'
+                              }`}
                             >
-                              <Power className="h-4 w-4" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => openEditSupplier(sup)}
-                              className="rounded-lg p-1.5 text-[#7C3AED] hover:bg-[#F5F3FF]"
-                              title="Edit supplier"
+                              {cls.badgeLabel}
+                            </p>
+                          </td>
+                          <td className="px-4 py-3 text-xs font-medium text-gray-700">
+                            {sup.adapterKey}
+                          </td>
+                          <td className="px-4 py-3 text-xs text-gray-700">
+                            {sup.supportedCountries.join(', ') || sup.warehouseCountry}
+                          </td>
+                          <td className="px-4 py-3 text-xs font-semibold text-amber-700">
+                            {sup.integrationStatus.replace(/_/g, ' ')}
+                          </td>
+                          <td className="px-4 py-3 text-xs text-gray-700">
+                            {paymentLabel}
+                          </td>
+                          <td className="px-4 py-3 text-xs">
+                            <span
+                              className={
+                                sup.isActive && !cls.isDemo
+                                  ? 'font-semibold text-emerald-700'
+                                  : 'text-gray-500'
+                              }
                             >
-                              <Pencil className="h-4 w-4" />
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
+                              {cls.isDemo ? 'demo reference' : sup.isActive ? sup.status : 'disabled'}
+                            </span>
+                          </td>
+                          <td className="px-4 py-3">
+                            <div className="flex items-center justify-end gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => void handleToggleSupplier(sup)}
+                                className="rounded-lg p-1.5 text-gray-600 hover:bg-gray-100"
+                                title={sup.isActive ? 'Disable supplier' : 'Enable supplier'}
+                              >
+                                <Power className="h-4 w-4" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => openEditSupplier(sup)}
+                                className="rounded-lg p-1.5 text-[#7C3AED] hover:bg-[#F5F3FF]"
+                                title="Edit supplier"
+                              >
+                                <Pencil className="h-4 w-4" />
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -1032,53 +1142,140 @@ export function AdminSuppliers({
               </div>
             ) : (
               <div className="overflow-x-auto">
-                <table className="w-full min-w-[700px] text-left text-sm">
+                <table className="w-full min-w-[960px] text-left text-sm">
                   <thead className="border-b border-gray-200 bg-[#F9FAFB] text-xs font-semibold uppercase tracking-wide text-gray-500">
                     <tr>
                       <th className="px-4 py-3">SKART Product</th>
                       <th className="px-4 py-3">Supplier</th>
                       <th className="px-4 py-3">Supplier SKU</th>
-                      <th className="px-4 py-3">Purchase Cost</th>
+                      <th className="px-4 py-3">Purchase Cost (USD / INR)</th>
+                      <th className="px-4 py-3">Landed Cost Breakdown (INR)</th>
+                      <th className="px-4 py-3">Selling / Est. Profit (INR)</th>
                       <th className="px-4 py-3">Stock</th>
                       <th className="px-4 py-3">SKU COD</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-gray-100">
-                    {supplierProducts.map((sp) => (
-                      <tr key={sp.supplierProductId} className="hover:bg-[#F9FAFB]">
-                        <td className="px-4 py-3">
-                          <p className="font-semibold text-[#111827]">
-                            {productMap.get(sp.productId)?.name || sp.productId}
-                          </p>
-                          <p className="text-xs text-gray-500">{sp.productId}</p>
-                        </td>
-                        <td className="px-4 py-3 text-xs text-gray-700">
-                          {supplierMap.get(sp.supplierId)?.supplierName || sp.supplierId}
-                        </td>
-                        <td className="px-4 py-3 font-mono text-xs text-gray-700">
-                          {sp.supplierSKU}
-                        </td>
-                        <td className="tabular-nums px-4 py-3 text-sm font-semibold text-[#111827]">
-                          {sp.wholesaleCurrency === 'USD'
-                            ? `$${sp.supplierCost}`
-                            : formatInr(sp.supplierCost)}
-                        </td>
-                        <td className="tabular-nums px-4 py-3 text-xs text-gray-700">
-                          {sp.stockQuantity}
-                        </td>
-                        <td className="px-4 py-3 text-xs">
-                          <span
-                            className={
-                              sp.codSupportedBySupplierSku
-                                ? 'font-semibold text-emerald-700'
-                                : 'text-gray-500'
-                            }
-                          >
-                            {sp.codSupportedBySupplierSku ? 'Eligible' : 'No COD'}
-                          </span>
-                        </td>
-                      </tr>
-                    ))}
+                    {supplierProducts.map((sp) => {
+                      const prod = productMap.get(sp.productId);
+                      const isUsd = sp.wholesaleCurrency === 'USD';
+                      const catRule = resolveEffectiveCategoryRule(
+                        pricingRules,
+                        prod?.categoryId
+                      ).rule;
+                      const bd = computeLandedPricingBreakdown({
+                        supplierCost: sp.supplierCost,
+                        supplierCurrency: sp.wholesaleCurrency,
+                        usdToInrRate: fxRateValid ? pricingRules.usdToInrRate : null,
+                        fallbackShippingCostInr: catRule.shippingCostInr,
+                        otherCostsInr: catRule.otherCostsInr,
+                        sellingPriceInr: prod?.sellingPrice ?? 0,
+                      });
+                      const directConv = isUsd
+                        ? convertAmountToInr(
+                            sp.supplierCost,
+                            sp.wholesaleCurrency,
+                            pricingRules.usdToInrRate
+                          )
+                        : null;
+                      return (
+                        <tr key={sp.supplierProductId} className="hover:bg-[#F9FAFB]">
+                          <td className="px-4 py-3">
+                            <p className="font-semibold text-[#111827]">
+                              {prod?.name || sp.productId}
+                            </p>
+                            <p className="text-xs text-gray-500">{sp.productId}</p>
+                          </td>
+                          <td className="px-4 py-3 text-xs text-gray-700">
+                            {supplierMap.get(sp.supplierId)?.supplierName || sp.supplierId}
+                          </td>
+                          <td className="px-4 py-3 font-mono text-xs text-gray-700">
+                            {sp.supplierSKU}
+                          </td>
+                          <td className="tabular-nums px-4 py-3 text-xs">
+                            {isUsd ? (
+                              <div>
+                                <p className="font-semibold text-[#111827]">
+                                  {formatUsd(sp.supplierCost)}
+                                </p>
+                                {directConv?.ok && directConv.inrAmount !== null ? (
+                                  <p className="mt-0.5 font-semibold text-[#7C3AED]">
+                                    {formatInrWithDecimals(directConv.inrAmount)}
+                                    <span className="ml-1 font-normal text-gray-500">
+                                      (@ ₹{pricingRules.usdToInrRate})
+                                    </span>
+                                  </p>
+                                ) : (
+                                  <p className="mt-0.5 font-semibold text-red-600">
+                                    FX rate required
+                                  </p>
+                                )}
+                              </div>
+                            ) : (
+                              <span className="text-sm font-semibold text-[#111827]">
+                                {formatInrWithDecimals(sp.supplierCost)}
+                              </span>
+                            )}
+                          </td>
+                          <td className="tabular-nums px-4 py-3 text-xs">
+                            {bd.totalLandedCostInr !== null ? (
+                              <div className="space-y-0.5">
+                                <p className="font-semibold text-[#111827]">
+                                  Landed: {formatInrWithDecimals(bd.totalLandedCostInr)}
+                                </p>
+                                <p className="text-[11px] text-gray-500">
+                                  Ship {formatInrWithDecimals(bd.shippingCostInr)} + Other{' '}
+                                  {formatInrWithDecimals(bd.otherCostsInr)}
+                                </p>
+                              </div>
+                            ) : (
+                              <span className="font-medium text-red-600">
+                                {bd.blockReason || 'FX rate required'}
+                              </span>
+                            )}
+                          </td>
+                          <td className="tabular-nums px-4 py-3 text-xs">
+                            {prod && prod.sellingPrice > 0 ? (
+                              <div className="space-y-0.5">
+                                <p className="font-semibold text-[#111827]">
+                                  Sell: {formatInr(prod.sellingPrice)}
+                                </p>
+                                {bd.estimatedGrossProfitInr !== null ? (
+                                  <p
+                                    className={`font-semibold ${
+                                      bd.estimatedGrossProfitInr < 0
+                                        ? 'text-red-600'
+                                        : 'text-emerald-700'
+                                    }`}
+                                  >
+                                    Profit: {formatInrWithDecimals(bd.estimatedGrossProfitInr)}
+                                    {bd.grossMarginPct !== null ? ` (${bd.grossMarginPct}%)` : ''}
+                                  </p>
+                                ) : (
+                                  <p className="text-[11px] text-gray-400">Profit: —</p>
+                                )}
+                              </div>
+                            ) : (
+                              <span className="text-gray-400">Unset (Draft)</span>
+                            )}
+                          </td>
+                          <td className="tabular-nums px-4 py-3 text-xs text-gray-700">
+                            {sp.stockQuantity}
+                          </td>
+                          <td className="px-4 py-3 text-xs">
+                            <span
+                              className={
+                                sp.codSupportedBySupplierSku
+                                  ? 'font-semibold text-emerald-700'
+                                  : 'text-gray-500'
+                              }
+                            >
+                              {sp.codSupportedBySupplierSku ? 'Eligible' : 'No COD'}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
@@ -1405,15 +1602,41 @@ export function AdminSuppliers({
                 </div>
               </div>
               <div className="space-y-2 text-sm">
-                <label className="flex cursor-pointer items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={supportsCod}
-                    onChange={(e) => setSupportsCod(e.target.checked)}
-                    className="h-4 w-4 accent-[#7C3AED]"
-                  />
-                  <span>Supplier supports Cash on Delivery</span>
-                </label>
+                {(() => {
+                  const existingSup = editingSupId
+                    ? suppliers.find((s) => s.supplierId === editingSupId)
+                    : undefined;
+                  const modalCls = classifySupplierVerification({
+                    supplierId: editingSupId || `sup-${slugifyText(supName || 'new')}`,
+                    adapterKey,
+                    integrationStatus: existingSup?.integrationStatus ?? 'disabled_not_configured',
+                    supportsCod,
+                  });
+                  const codBlocked = !modalCls.isVerified || modalCls.isDemo || modalCls.isCj;
+                  return (
+                    <div className="space-y-1">
+                      <label className={`flex items-center gap-2 ${codBlocked ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'}`}>
+                        <input
+                          type="checkbox"
+                          disabled={codBlocked}
+                          checked={codBlocked ? false : supportsCod}
+                          onChange={(e) => setSupportsCod(e.target.checked)}
+                          className="h-4 w-4 accent-[#7C3AED]"
+                        />
+                        <span>Supplier supports Cash on Delivery</span>
+                      </label>
+                      {codBlocked && (
+                        <p className="text-[11px] text-amber-800">
+                          {modalCls.isCj
+                            ? 'COD is permanently disabled for CJdropshipping suppliers (Prepaid only).'
+                            : modalCls.isDemo
+                              ? 'Demo reference suppliers cannot offer Cash on Delivery.'
+                              : 'COD requires a verified supplier integration before it can be enabled.'}
+                        </p>
+                      )}
+                    </div>
+                  );
+                })()}
                 <label className="flex cursor-pointer items-center gap-2">
                   <input
                     type="checkbox"
@@ -1477,6 +1700,7 @@ export function AdminSuppliers({
                   onChange={(e) => setCredSupplierId(e.target.value)}
                   className="mt-1 w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm"
                 >
+                  <option value="">Select supplier…</option>
                   {suppliers.map((s) => (
                     <option key={s.supplierId} value={s.supplierId}>
                       {s.supplierName}
@@ -1572,6 +1796,7 @@ export function AdminSuppliers({
                   onChange={(e) => setMapSupplierId(e.target.value)}
                   className="mt-1 w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm"
                 >
+                  <option value="">Select supplier…</option>
                   {suppliers.map((s) => (
                     <option key={s.supplierId} value={s.supplierId}>
                       {s.supplierName}
@@ -1623,15 +1848,37 @@ export function AdminSuppliers({
                   className="tabular-nums mt-1 w-full rounded-lg border border-gray-300 px-3 py-2 text-sm"
                 />
               </div>
-              <label className="flex cursor-pointer items-center gap-2 text-sm">
-                <input
-                  type="checkbox"
-                  checked={mapCodSku}
-                  onChange={(e) => setMapCodSku(e.target.checked)}
-                  className="h-4 w-4 accent-[#7C3AED]"
-                />
-                <span>SKU supports Cash on Delivery</span>
-              </label>
+              {(() => {
+                const chosenSup = supplierMap.get(mapSupplierId);
+                const mapCls = classifySupplierVerification({
+                  supplierId: mapSupplierId,
+                  adapterKey: chosenSup?.adapterKey,
+                  integrationStatus: chosenSup?.integrationStatus,
+                  supportsCod: chosenSup?.supportsCod,
+                });
+                const skuCodBlocked = !mapCls.codAllowedBySupplier;
+                return (
+                  <div className="space-y-1">
+                    <label
+                      className={`flex items-center gap-2 text-sm ${
+                        skuCodBlocked ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'
+                      }`}
+                    >
+                      <input
+                        type="checkbox"
+                        disabled={skuCodBlocked}
+                        checked={skuCodBlocked ? false : mapCodSku}
+                        onChange={(e) => setMapCodSku(e.target.checked)}
+                        className="h-4 w-4 accent-[#7C3AED]"
+                      />
+                      <span>SKU supports Cash on Delivery</span>
+                    </label>
+                    {skuCodBlocked && (
+                      <p className="text-[11px] text-amber-800">{mapCls.codReason}</p>
+                    )}
+                  </div>
+                );
+              })()}
               <div className="flex justify-end gap-2.5 border-t border-gray-200 pt-4">
                 <button
                   type="button"
@@ -1696,6 +1943,7 @@ export function AdminSuppliers({
                   onChange={(e) => setRmSupplierId(e.target.value)}
                   className="mt-1 w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm"
                 >
+                  <option value="">Select supplier…</option>
                   {suppliers.map((s) => (
                     <option key={s.supplierId} value={s.supplierId}>
                       {s.supplierName}
@@ -1816,6 +2064,7 @@ export function AdminSuppliers({
                   onChange={(e) => setInvSupplierId(e.target.value)}
                   className="mt-1 w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm"
                 >
+                  <option value="">Select supplier…</option>
                   {suppliers.map((s) => (
                     <option key={s.supplierId} value={s.supplierId}>
                       {s.supplierName}

@@ -14,8 +14,10 @@ import { ProductArtwork } from '../components/ProductArtwork';
 import { ProductCard } from '../components/ProductCard';
 import { QuantityStepper } from '../components/QuantityStepper';
 import { useStore } from '../context/StoreContext';
+import { fetchProductBySlugFromFirestore } from '../services/firestoreCatalogService';
+import { evaluateCartShipping } from '../services/shipping/shippingEngine';
+import type { Product } from '../types/product';
 import {
-  formatEstimatedDeliveryWindow,
   formatInr,
   getDiscountPercentage,
 } from '../utils/commerce';
@@ -26,13 +28,48 @@ export function ProductDetailPage({ slug }: { slug: string }) {
     products,
     navigate,
     location,
+    setDeliveryPincode,
+    shippingMethods,
+    pincodeRules,
+    codSettings,
+    shippingConfig,
     addToCart,
     toggleWishlist,
     isWishlisted,
     recordProductView,
   } = useStore();
 
-  const product = products.find((p) => p.slug === slug);
+  const cachedProduct = products.find((p) => p.slug === slug);
+  const [remoteProduct, setRemoteProduct] = useState<Product | null>(null);
+  const [fetchingProduct, setFetchingProduct] = useState(false);
+  const [pinInput, setPinInput] = useState(location.pincode);
+  const [pinCheckError, setPinCheckError] = useState('');
+
+  useEffect(() => {
+    setPinInput(location.pincode);
+    setPinCheckError('');
+  }, [location.pincode]);
+
+  useEffect(() => {
+    if (cachedProduct) {
+      setRemoteProduct(null);
+      setFetchingProduct(false);
+      return;
+    }
+    let cancelled = false;
+    setFetchingProduct(true);
+    void fetchProductBySlugFromFirestore(slug).then((found) => {
+      if (!cancelled) {
+        setRemoteProduct(found);
+        setFetchingProduct(false);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [cachedProduct, slug]);
+
+  const product = cachedProduct ?? remoteProduct ?? undefined;
 
   const [selectedMediaIdx, setSelectedMediaIdx] = useState(0);
   const [selectedColor, setSelectedColor] = useState('');
@@ -47,6 +84,14 @@ export function ProductDetailPage({ slug }: { slug: string }) {
     setQuantity(1);
     recordProductView(product.id);
   }, [product, recordProductView]);
+
+  if (fetchingProduct) {
+    return (
+      <div className="mx-auto max-w-3xl px-4 py-20 text-center">
+        <p className="text-sm font-medium text-gray-600">Loading product details…</p>
+      </div>
+    );
+  }
 
   if (!product) {
     return (
@@ -90,11 +135,28 @@ export function ProductDetailPage({ slug }: { slug: string }) {
     navigate('/checkout');
   };
 
-  const deliveryWindow = formatEstimatedDeliveryWindow(
-    product.fulfilmentSummary.estimatedDaysMin,
-    product.fulfilmentSummary.estimatedDaysMax,
-    location.deliverySpeedDaysOffset
-  );
+  const shippingPreview = evaluateCartShipping({
+    cartItems: [
+      {
+        key: `${product.id}__preview`,
+        productId: product.id,
+        color: selectedColor || 'Standard',
+        size: selectedSize || 'One Size',
+        quantity,
+        addedAt: '',
+      },
+    ],
+    products: [product],
+    pincode: location.pincode,
+    selectedShippingMethod:
+      shippingMethods.find((m) => m.id === product.fulfilmentSummary.supportedShippingMethodIds[0]) ??
+      shippingMethods[0],
+    shippingConfig,
+    pincodeRules,
+    codSettings,
+  });
+  const activeShipment = shippingPreview.shipments[0];
+  const deliveryWindow = activeShipment?.estimatedDeliveryLabel ?? 'Verified at checkout';
 
   return (
     <div className="mx-auto max-w-7xl px-4 py-8 sm:px-6 lg:px-8">
@@ -319,19 +381,62 @@ export function ProductDetailPage({ slug }: { slug: string }) {
               </div>
             </div>
 
-            {/* Delivery & Fulfilment Information */}
+            {/* Delivery, PIN Checker & Fulfilment Information */}
             <div className="mt-6 space-y-3 rounded-xl bg-[#F3F4F6] p-4 text-xs text-gray-700">
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const res = setDeliveryPincode(pinInput);
+                  if (!res.ok) {
+                    setPinCheckError(res.error || 'Enter a valid 6-digit Indian PIN code.');
+                  } else {
+                    setPinCheckError('');
+                  }
+                }}
+                className="flex flex-wrap items-center gap-2 border-b border-gray-200 pb-3"
+              >
+                <label htmlFor="pdp-pincode-input" className="font-semibold text-[#111827]">
+                  Delivery PIN:
+                </label>
+                <input
+                  id="pdp-pincode-input"
+                  data-testid="pdp-pincode-input"
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={6}
+                  value={pinInput}
+                  onChange={(e) => {
+                    setPinInput(e.target.value.replace(/\D/g, '').slice(0, 6));
+                    if (pinCheckError) setPinCheckError('');
+                  }}
+                  placeholder="6-digit PIN"
+                  className="tabular-nums w-28 rounded-lg border border-gray-300 bg-white px-2.5 py-1.5 text-xs text-[#111827]"
+                />
+                <button
+                  type="submit"
+                  className="rounded-lg bg-[#111827] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#7C3AED]"
+                >
+                  Check
+                </button>
+                {pinCheckError && <span className="w-full text-red-600">{pinCheckError}</span>}
+              </form>
+
               <div className="flex items-start gap-2.5">
                 <Truck className="mt-0.5 h-4 w-4 shrink-0 text-[#7C3AED]" aria-hidden="true" />
                 <div>
                   <p className="font-semibold text-[#111827]">
-                    Estimated delivery to {location.city} ({location.pincode}): {deliveryWindow}
+                    {shippingPreview.allShipmentsAvailable && activeShipment
+                      ? `Delivery to ${shippingPreview.serviceability.state} (${location.pincode}): ${deliveryWindow}`
+                      : `Delivery unavailable to ${location.pincode}`}
                   </p>
                   <p className="mt-0.5 text-gray-600">
-                    Fulfilment: {product.fulfilmentSummary.fulfilmentTypeLabel} ({product.fulfilmentSummary.partnerLabel}).
-                    {product.fulfilmentSummary.freeDeliveryEligible
-                      ? ' Free standard delivery included.'
-                      : ` Standard delivery charge ${formatInr(product.fulfilmentSummary.shippingChargeInr)} (free on orders ₹999+).`}
+                    {shippingPreview.allShipmentsAvailable && activeShipment
+                      ? `${activeShipment.supplierLabel} · ${activeShipment.carrierLabel}. ${
+                          activeShipment.shippingChargeInr === 0 && activeShipment.shippingVerified
+                            ? 'Verified free delivery.'
+                            : `Estimated shipping: ${formatInr(activeShipment.shippingChargeInr)}.`
+                        }`
+                      : shippingPreview.unavailableReasons[0] || shippingPreview.serviceability.reason}
                   </p>
                 </div>
               </div>
@@ -340,12 +445,12 @@ export function ProductDetailPage({ slug }: { slug: string }) {
                 <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-[#7C3AED]" aria-hidden="true" />
                 <div>
                   <p className="font-semibold text-[#111827]">
-                    {product.fulfilmentSummary.supportsCod
-                      ? 'UPI & conditional COD check at checkout'
-                      : 'Prepaid UPI only'}
+                    {activeShipment?.prepaidOnly
+                      ? 'Prepaid payment required (UPI / Card / NetBanking)'
+                      : 'UPI & conditional COD check at checkout'}
                   </p>
                   <p className="mt-0.5 text-gray-600">
-                    {product.fulfilmentSummary.codExplanation}
+                    {activeShipment?.codReason || product.fulfilmentSummary.codExplanation}
                   </p>
                 </div>
               </div>

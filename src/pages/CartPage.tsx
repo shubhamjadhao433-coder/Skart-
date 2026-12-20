@@ -1,8 +1,10 @@
-import { AlertCircle, ArrowRight, ShoppingBag, Trash2 } from 'lucide-react';
+import { useEffect, useMemo, useState } from 'react';
+import { AlertCircle, ArrowRight, MapPin, ShoppingBag, Trash2, Truck } from 'lucide-react';
 import { Breadcrumb } from '../components/Breadcrumb';
 import { ProductArtwork } from '../components/ProductArtwork';
 import { QuantityStepper } from '../components/QuantityStepper';
 import { useStore } from '../context/StoreContext';
+import { evaluateCartShipping } from '../services/shipping/shippingEngine';
 import {
   calculateCartPricing,
   evaluateCodEligibility,
@@ -12,16 +14,55 @@ import {
 export function CartPage() {
   const {
     cartItems,
+    cartSyncing,
+    cartValidation,
+    removeUnavailableCartItems,
     products,
+    location,
+    setDeliveryPincode,
+    shippingMethods,
+    pincodeRules,
+    codSettings,
+    shippingConfig,
     navigate,
     updateCartQuantity,
     removeFromCart,
     clearCart,
   } = useStore();
 
-  const productMap = new Map(products.map((p) => [p.id, p]));
-  const pricing = calculateCartPricing(cartItems, products);
-  const codStatus = evaluateCodEligibility(cartItems, products);
+  const [pinDraft, setPinDraft] = useState(location.pincode);
+  const [pinError, setPinError] = useState('');
+
+  useEffect(() => {
+    setPinDraft(location.pincode);
+    setPinError('');
+  }, [location.pincode]);
+
+  const validCartItems = cartValidation.validCartItems;
+  const unavailableItems = cartValidation.unavailableItems;
+
+  const shippingEval = useMemo(
+    () =>
+      evaluateCartShipping({
+        cartItems: validCartItems,
+        products,
+        pincode: location.pincode,
+        selectedShippingMethod: shippingMethods[0] ?? null,
+        shippingConfig,
+        pincodeRules,
+        codSettings,
+      }),
+    [codSettings, location.pincode, pincodeRules, products, shippingConfig, shippingMethods, validCartItems]
+  );
+
+  const pricing = calculateCartPricing(validCartItems, products, 'upi', {
+    shippingChargeOverrideInr:
+      validCartItems.length > 0 && shippingEval.allShipmentsAvailable
+        ? shippingEval.totalShippingInr
+        : null,
+    shippingChargeKnownOverride: shippingEval.allShipmentsAvailable,
+  });
+  const codStatus = evaluateCodEligibility(validCartItems, products);
 
   if (cartItems.length === 0) {
     return (
@@ -58,7 +99,12 @@ export function CartPage() {
           <h1 className="font-heading text-3xl font-bold text-[#111827]">Shopping Cart</h1>
           <p className="mt-1 text-sm text-gray-600">
             <span className="tabular-nums font-semibold text-[#111827]">{pricing.itemCount}</span>{' '}
-            {pricing.itemCount === 1 ? 'item' : 'items'} saved in your cart
+            {pricing.itemCount === 1 ? 'valid item' : 'valid items'} ready for checkout
+            {unavailableItems.length > 0 && (
+              <span className="ml-2 text-red-700 font-medium">
+                · {unavailableItems.length} unavailable
+              </span>
+            )}
           </p>
         </div>
         <button
@@ -70,11 +116,68 @@ export function CartPage() {
         </button>
       </div>
 
+      {/* Stale / Deleted Product Recovery Banner */}
+      {unavailableItems.length > 0 && (
+        <div
+          role="alert"
+          data-testid="cart-unavailable-banner"
+          className="mb-6 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-900"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div className="flex items-start gap-2.5">
+              <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-red-600" aria-hidden="true" />
+              <div>
+                <p className="font-semibold">
+                  {unavailableItems.length} item(s) in your cart can no longer be checked out
+                </p>
+                <p className="mt-0.5 text-xs text-red-800">
+                  Your other valid items are safe. Remove unavailable items below to continue to checkout.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              data-testid="cart-remove-unavailable-all"
+              onClick={removeUnavailableCartItems}
+              className="rounded-lg bg-red-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-red-800"
+            >
+              Remove Unavailable Items
+            </button>
+          </div>
+          <ul className="mt-3 space-y-2 border-t border-red-200 pt-3 text-xs">
+            {unavailableItems.map((entry) => (
+              <li
+                key={entry.cartItem.key}
+                className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-white/80 px-3 py-2"
+              >
+                <div>
+                  <span className="font-semibold text-[#111827]">
+                    {entry.product?.name ?? entry.canonicalProductId}
+                  </span>
+                  <span className="ml-2 text-red-700">— {entry.message}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => removeFromCart(entry.cartItem.key)}
+                  className="inline-flex items-center gap-1 font-semibold text-red-700 hover:underline"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Remove</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {cartSyncing && (
+        <p className="mb-4 text-xs text-gray-500">Verifying cart items against SKART catalogue…</p>
+      )}
+
       <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
-        {/* Line Items */}
+        {/* Valid Line Items */}
         <div className="space-y-4 lg:col-span-8">
-          {cartItems.map((item) => {
-            const product = productMap.get(item.productId);
+          {cartValidation.validItems.map(({ cartItem: item, product }) => {
             if (!product) return null;
             const media = product.media[0];
             const lineTotal = product.price * item.quantity;
@@ -122,8 +225,8 @@ export function CartPage() {
                       </p>
                       <p className="mt-1 text-xs text-gray-500">
                         {product.fulfilmentSummary.supportsCod
-                          ? 'COD checked at checkout by PIN code & shipping method'
-                          : 'Prepaid UPI only (COD unavailable)'}
+                          ? 'Domestic fulfilment · COD checked at checkout by PIN code'
+                          : 'Prepaid online payment required (UPI / Card / NetBanking)'}
                       </p>
                     </div>
                     <p className="tabular-nums font-heading text-lg font-bold text-[#111827]">
@@ -165,6 +268,58 @@ export function CartPage() {
           <div className="sticky top-32 rounded-2xl border border-gray-200 bg-white p-6">
             <h2 className="font-heading text-lg font-bold text-[#111827]">Order Summary</h2>
 
+            {/* India-wide PIN Serviceability Checker */}
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const res = setDeliveryPincode(pinDraft);
+                if (!res.ok) {
+                  setPinError(res.error || 'Enter a valid 6-digit Indian PIN code.');
+                } else {
+                  setPinError('');
+                }
+              }}
+              className="mt-4 rounded-xl bg-[#F9FAFB] p-3 text-xs"
+            >
+              <label htmlFor="cart-pincode-input" className="flex items-center gap-1.5 font-semibold text-[#111827]">
+                <MapPin className="h-3.5 w-3.5 text-[#7C3AED]" aria-hidden="true" />
+                <span>Check India Delivery PIN</span>
+              </label>
+              <div className="mt-2 flex gap-2">
+                <input
+                  id="cart-pincode-input"
+                  data-testid="cart-pincode-input"
+                  type="text"
+                  inputMode="numeric"
+                  maxLength={6}
+                  value={pinDraft}
+                  onChange={(e) => {
+                    setPinDraft(e.target.value.replace(/\D/g, '').slice(0, 6));
+                    if (pinError) setPinError('');
+                  }}
+                  placeholder="6-digit PIN"
+                  className="tabular-nums w-full rounded-lg border border-gray-300 bg-white px-2.5 py-1.5 text-xs text-[#111827]"
+                />
+                <button
+                  type="submit"
+                  className="shrink-0 rounded-lg bg-[#111827] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#7C3AED]"
+                >
+                  Check
+                </button>
+              </div>
+              {pinError ? (
+                <p className="mt-1.5 text-red-600">{pinError}</p>
+              ) : (
+                <p
+                  className={`mt-1.5 ${
+                    shippingEval.serviceability.serviceable ? 'text-emerald-700' : 'text-red-600'
+                  }`}
+                >
+                  {shippingEval.serviceability.reason}
+                </p>
+              )}
+            </form>
+
             <dl className="mt-5 space-y-3 border-b border-gray-200 pb-5 text-sm">
               <div className="flex justify-between gap-4">
                 <dt className="text-gray-600">MRP Total</dt>
@@ -185,9 +340,13 @@ export function CartPage() {
                 </dd>
               </div>
               <div className="flex justify-between gap-4">
-                <dt className="text-gray-600">Delivery Charge</dt>
+                <dt className="text-gray-600">
+                  Shipping ({shippingEval.shipments.length > 1 ? `${shippingEval.shipments.length} shipments` : location.pincode})
+                </dt>
                 <dd className="tabular-nums font-medium text-[#111827]">
-                  {pricing.deliveryCharge === 0 ? (
+                  {!shippingEval.allShipmentsAvailable ? (
+                    <span className="text-red-600">Unavailable</span>
+                  ) : pricing.deliveryCharge === 0 && shippingEval.shipments.some((s) => s.shippingVerified) ? (
                     <span className="text-emerald-700">Free</span>
                   ) : (
                     formatInr(pricing.deliveryCharge)
@@ -197,19 +356,26 @@ export function CartPage() {
             </dl>
 
             <div className="mt-4 flex items-baseline justify-between gap-4">
-              <span className="font-heading text-base font-bold text-[#111827]">Total</span>
+              <span className="font-heading text-base font-bold text-[#111827]">Estimated Total</span>
               <span data-testid="cart-grand-total" className="tabular-nums font-heading text-2xl font-bold text-[#111827]">
                 {formatInr(pricing.grandTotal)}
               </span>
             </div>
 
-            {pricing.amountToFreeDelivery > 0 && (
-              <p className="mt-3 rounded-lg bg-[#F5F3FF] px-3 py-2 text-xs text-[#5B21B6]">
-                Add <span className="tabular-nums font-semibold">{formatInr(pricing.amountToFreeDelivery)}</span> more for free delivery.
+            {shippingEval.isMixedSupplierCart && (
+              <div className="mt-3 flex items-start gap-2 rounded-lg bg-[#F5F3FF] px-3 py-2 text-xs text-[#5B21B6]">
+                <Truck className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                <span>{shippingEval.mixedCartNotice}</span>
+              </div>
+            )}
+
+            {shippingEval.hasCjItems && (
+              <p className="mt-3 rounded-lg bg-orange-50 px-3 py-2 text-xs text-[#9A3412]">
+                {shippingEval.cjPrepaidNotice}
               </p>
             )}
 
-            {!codStatus.eligible && (
+            {!codStatus.eligible && !shippingEval.hasCjItems && validCartItems.length > 0 && (
               <div className="mt-3 flex items-start gap-2 rounded-lg bg-orange-50 px-3 py-2.5 text-xs text-[#9A3412]">
                 <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-[#F97316]" aria-hidden="true" />
                 <span>{codStatus.summaryMessage}</span>
@@ -218,8 +384,13 @@ export function CartPage() {
 
             <button
               type="button"
+              disabled={
+                validCartItems.length === 0 ||
+                unavailableItems.length > 0 ||
+                !shippingEval.allShipmentsAvailable
+              }
               onClick={() => navigate('/checkout')}
-              className="mt-6 flex w-full items-center justify-center gap-2 rounded-lg bg-[#7C3AED] px-6 py-3.5 text-sm font-semibold text-white transition-colors hover:bg-[#6D28D9]"
+              className="mt-6 flex w-full items-center justify-center gap-2 rounded-lg bg-[#7C3AED] px-6 py-3.5 text-sm font-semibold text-white transition-colors hover:bg-[#6D28D9] disabled:cursor-not-allowed disabled:bg-gray-300"
             >
               <span>Proceed to Checkout</span>
               <ArrowRight className="h-4 w-4" aria-hidden="true" />

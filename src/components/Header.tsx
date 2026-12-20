@@ -18,16 +18,25 @@ export function Header() {
     searchQuery,
     location,
     locations,
+    locationServiceability,
     setLocationById,
+    setDeliveryPincode,
     cartCount,
     wishlistIds,
     currentUser,
     categories,
   } = useStore();
   const [term, setTerm] = useState('');
+  const [pinDraft, setPinDraft] = useState(location.pincode);
+  const [pinError, setPinError] = useState('');
   const [showLocations, setShowLocations] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const locRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setPinDraft(location.pincode);
+    setPinError('');
+  }, [location.pincode]);
 
   useEffect(() => {
     const params = new URLSearchParams(searchQuery);
@@ -136,13 +145,68 @@ export function Header() {
             {showLocations && (
               <div
                 role="dialog"
-                aria-label="Choose delivery location"
-                className="absolute right-0 mt-2 w-64 rounded-xl border border-gray-200 bg-white p-2 shadow-lg"
+                aria-label="Choose India delivery PIN code"
+                className="absolute right-0 mt-2 w-76 rounded-xl border border-gray-200 bg-white p-3 shadow-lg"
               >
-                <p className="px-3 py-2 text-xs font-semibold text-gray-500">
-                  Select delivery city
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const res = setDeliveryPincode(pinDraft);
+                    if (!res.ok) {
+                      setPinError(res.error || 'Enter a valid 6-digit Indian PIN code.');
+                    } else {
+                      setPinError('');
+                      setShowLocations(false);
+                    }
+                  }}
+                  className="mb-2 border-b border-gray-100 pb-3"
+                >
+                  <label
+                    htmlFor="header-pincode-input"
+                    className="block text-xs font-semibold text-[#111827]"
+                  >
+                    Enter any Indian PIN code
+                  </label>
+                  <div className="mt-1.5 flex gap-1.5">
+                    <input
+                      id="header-pincode-input"
+                      data-testid="header-pincode-input"
+                      type="text"
+                      inputMode="numeric"
+                      maxLength={6}
+                      value={pinDraft}
+                      onChange={(e) => {
+                        setPinDraft(e.target.value.replace(/\D/g, '').slice(0, 6));
+                        if (pinError) setPinError('');
+                      }}
+                      placeholder="e.g. 440001"
+                      className="tabular-nums w-full rounded-lg border border-gray-300 px-2.5 py-1.5 text-sm text-[#111827] focus:border-[#7C3AED] focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      data-testid="header-pincode-apply"
+                      className="shrink-0 rounded-lg bg-[#7C3AED] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#6D28D9]"
+                    >
+                      Apply
+                    </button>
+                  </div>
+                  {pinError ? (
+                    <p className="mt-1 text-[11px] text-red-600">{pinError}</p>
+                  ) : (
+                    <p
+                      className={`mt-1 text-[11px] ${
+                        locationServiceability.serviceable ? 'text-emerald-700' : 'text-red-600'
+                      }`}
+                    >
+                      {location.pincode}: {locationServiceability.state}
+                    </p>
+                  )}
+                </form>
+
+                <p className="px-2 py-1 text-[11px] font-semibold uppercase tracking-wide text-gray-400">
+                  Quick city shortcuts
                 </p>
-                <ul className="max-h-64 overflow-y-auto">
+                <ul className="max-h-52 overflow-y-auto">
                   {locations.map((loc) => {
                     const selected = loc.id === location.id;
                     return (
@@ -153,7 +217,7 @@ export function Header() {
                             setLocationById(loc.id);
                             setShowLocations(false);
                           }}
-                          className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-sm transition-colors ${
+                          className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors ${
                             selected
                               ? 'bg-[#F5F3FF] font-semibold text-[#7C3AED]'
                               : 'text-[#111827] hover:bg-gray-100'
@@ -162,7 +226,7 @@ export function Header() {
                           <span>
                             {loc.city}, {loc.state}
                           </span>
-                          <span className="tabular-nums text-xs text-gray-500">{loc.pincode}</span>
+                          <span className="tabular-nums text-gray-500">{loc.pincode}</span>
                         </button>
                       </li>
                     );
@@ -309,25 +373,46 @@ export function Header() {
             </button>
           </form>
 
-          <div className="mb-4 flex items-center justify-between rounded-lg bg-[#F3F4F6] px-3 py-2.5">
-            <div className="flex items-center gap-2 text-sm text-[#111827]">
-              <MapPin className="h-4 w-4 text-[#7C3AED]" aria-hidden="true" />
-              <label htmlFor="mobile-loc-select" className="font-medium">
-                Deliver to
-              </label>
-            </div>
-            <select
-              id="mobile-loc-select"
-              value={location.id}
-              onChange={(e) => setLocationById(e.target.value)}
-              className="rounded-md border border-gray-300 bg-white px-2.5 py-1 text-sm font-medium text-[#111827]"
+          <div className="mb-4 rounded-lg bg-[#F3F4F6] px-3 py-2.5">
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                const res = setDeliveryPincode(pinDraft);
+                if (!res.ok) {
+                  setPinError(res.error || 'Enter a valid 6-digit Indian PIN code.');
+                } else {
+                  setPinError('');
+                }
+              }}
+              className="flex items-center justify-between gap-2"
             >
-              {locations.map((loc) => (
-                <option key={loc.id} value={loc.id}>
-                  {loc.city} ({loc.pincode})
-                </option>
-              ))}
-            </select>
+              <div className="flex items-center gap-2 text-sm text-[#111827]">
+                <MapPin className="h-4 w-4 shrink-0 text-[#7C3AED]" aria-hidden="true" />
+                <label htmlFor="mobile-pin-input" className="font-medium">
+                  PIN
+                </label>
+              </div>
+              <input
+                id="mobile-pin-input"
+                type="text"
+                inputMode="numeric"
+                maxLength={6}
+                value={pinDraft}
+                onChange={(e) => {
+                  setPinDraft(e.target.value.replace(/\D/g, '').slice(0, 6));
+                  if (pinError) setPinError('');
+                }}
+                placeholder="6-digit PIN"
+                className="tabular-nums w-28 rounded-md border border-gray-300 bg-white px-2.5 py-1 text-sm font-medium text-[#111827]"
+              />
+              <button
+                type="submit"
+                className="rounded-md bg-[#7C3AED] px-2.5 py-1 text-xs font-semibold text-white"
+              >
+                Check
+              </button>
+            </form>
+            {pinError && <p className="mt-1 text-xs text-red-600">{pinError}</p>}
           </div>
 
           <div className="grid grid-cols-2 gap-1.5 text-sm">

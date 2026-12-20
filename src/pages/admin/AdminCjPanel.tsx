@@ -4360,7 +4360,9 @@ export function AdminCjPanel({
                                     Landed {formatInrWithDecimals(vBreak.totalLandedCostInr)}
                                   </span>
                                   <p className="text-[10px] text-[#7C3AED]">
-                                    Sug. ₹{vBreak.effectiveSellingPriceInr}
+                                    {vBreak.suggestedSellingPriceInr > 0
+                                      ? `Sug. ${formatInrWithDecimals(vBreak.suggestedSellingPriceInr)}`
+                                      : 'Sug. —'}
                                     {vBreak.estimatedGrossProfitInr !== null
                                       ? ` · Profit ${formatInrWithDecimals(vBreak.estimatedGrossProfitInr)}`
                                       : ''}

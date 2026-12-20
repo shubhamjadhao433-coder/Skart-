@@ -119,7 +119,14 @@ export async function fetchCjImageViaProxy(params: {
     body: JSON.stringify({ url: params.url }),
   });
   if (!proxyRes.ok) {
-    throw new Error(`Proxy HTTP ${proxyRes.status}`);
+    const errPayload = (await proxyRes.json().catch(() => ({}))) as {
+      error?: string;
+      message?: string;
+      errorCode?: string;
+    };
+    const detail = errPayload.error || errPayload.message || `Proxy HTTP ${proxyRes.status}`;
+    const msg = errPayload.errorCode ? `${detail} (${errPayload.errorCode})` : detail;
+    throw new Error(msg);
   }
   return proxyRes.blob();
 }

@@ -2,6 +2,7 @@ import { FormEvent, useCallback, useEffect, useState } from 'react';
 import {
   ArrowLeft,
   BadgeIndianRupee,
+  CreditCard,
   FolderKanban,
   LayoutDashboard,
   Lock,
@@ -28,11 +29,17 @@ import {
 } from '../../services/suppliers/cjDiagnostics';
 import type { AdminSection } from '../../types/admin';
 import { DEFAULT_CATEGORIES_SEED, DEFAULT_STOREFRONT_SETTINGS } from '../../utils/adminMetrics';
+import {
+  clearCachedAdminPricingRules,
+  createDefaultAdminPricingRules,
+} from '../../utils/pricingRules';
 import { DEFAULT_ADMIN_COD_SETTINGS } from '../../data/shippingAndCod';
+import { DEFAULT_SHIPPING_CONFIG_SETTINGS } from '../../services/shipping/shippingEngine';
 import { AdminCategories } from './AdminCategories';
 import { AdminCod } from './AdminCod';
 import { AdminOrders } from './AdminOrders';
 import { AdminOverview } from './AdminOverview';
+import { AdminPayments } from './AdminPayments';
 import { AdminPricing } from './AdminPricing';
 import { AdminProducts } from './AdminProducts';
 import { AdminSettings } from './AdminSettings';
@@ -48,6 +55,7 @@ const NAV_ITEMS: Array<{
   { id: 'categories', label: 'Categories', icon: FolderKanban },
   { id: 'suppliers', label: 'Suppliers', icon: Truck },
   { id: 'orders', label: 'Orders', icon: ShoppingCart },
+  { id: 'payments', label: 'Payments', icon: CreditCard },
   { id: 'pricing', label: 'Pricing & Margins', icon: BadgeIndianRupee },
   { id: 'cod', label: 'COD Controls', icon: ShieldCheck },
   { id: 'settings', label: 'Store Settings', icon: Settings },
@@ -72,7 +80,10 @@ const EMPTY_SNAPSHOT: AdminDashboardSnapshot = {
   shippingMethods: [],
   pincodeRules: [],
   codSettings: DEFAULT_ADMIN_COD_SETTINGS,
+  shippingConfig: DEFAULT_SHIPPING_CONFIG_SETTINGS,
   storeSettings: DEFAULT_STOREFRONT_SETTINGS,
+  pricingRules: createDefaultAdminPricingRules(''),
+  pricingRulesExists: false,
   errors: [],
   loadedAt: '',
 };
@@ -87,6 +98,7 @@ export function AdminPage() {
     loginWithEmail,
     signOutUser,
     refreshCatalog,
+    refreshShippingConfig,
     showToast,
     navigate,
   } = useStore();
@@ -152,12 +164,13 @@ export function AdminPage() {
     } else {
       setData(EMPTY_SNAPSHOT);
       setCjDiagnostics(null);
+      clearCachedAdminPricingRules();
     }
   }, [firebaseUser, isFirebaseAdmin, loadData]);
 
   const handleChanged = useCallback(async () => {
-    await Promise.all([loadData(), refreshCatalog()]);
-  }, [loadData, refreshCatalog]);
+    await Promise.all([loadData(), refreshCatalog(), refreshShippingConfig()]);
+  }, [loadData, refreshCatalog, refreshShippingConfig]);
 
   const handleEmailSignIn = async (e: FormEvent) => {
     e.preventDefault();
@@ -478,8 +491,11 @@ export function AdminPage() {
                   products={data.products}
                   productVariants={data.productVariants}
                   supplierProducts={data.supplierProducts}
+                  productSupplierMappings={data.productSupplierMappings}
                   categories={data.categories}
                   suppliers={data.suppliers}
+                  cjDiagnostics={cjDiagnostics}
+                  pricingRulesExists={data.pricingRulesExists}
                   onChanged={handleChanged}
                   onNotify={(msg, tone) => showToast(msg, tone)}
                 />
@@ -521,10 +537,17 @@ export function AdminPage() {
                   onNotify={(msg, tone) => showToast(msg, tone)}
                 />
               )}
+              {section === 'payments' && (
+                <AdminPayments
+                  onNotify={(msg, tone) => showToast(msg, tone)}
+                />
+              )}
               {section === 'pricing' && (
                 <AdminPricing
                   products={data.products}
                   supplierProducts={data.supplierProducts}
+                  pricingRules={data.pricingRules}
+                  pricingRulesExists={data.pricingRulesExists}
                   onChanged={handleChanged}
                   onNotify={(msg, tone) => showToast(msg, tone)}
                 />
@@ -532,6 +555,7 @@ export function AdminPage() {
               {section === 'cod' && (
                 <AdminCod
                   codSettings={data.codSettings}
+                  shippingConfig={data.shippingConfig}
                   categories={effectiveCategories}
                   suppliers={data.suppliers}
                   products={data.products}

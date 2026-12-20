@@ -76,6 +76,8 @@ export interface Product {
     returnWindowDays: number;
     freeDeliveryEligible: boolean;
     shippingChargeInr: number;
+    /** False when actual shipping cost has not been verified from a supplier/shipping quote. */
+    shippingChargeKnown?: boolean;
   };
 }
 

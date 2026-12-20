@@ -2,6 +2,7 @@ import { CATEGORIES } from '../data/categories';
 import { RAW_PRODUCTS } from '../data/products';
 import { SUPPLIER_PARTNERS } from '../data/suppliers';
 import type { Category, CategorySlug, CollectionTag, Product } from '../types/product';
+import { resolveProductCodEligibility } from './suppliers/supplierEligibility';
 
 /**
  * Customer-facing catalog service.
@@ -23,32 +24,31 @@ function getFulfilmentTypeLabel(adapterKey?: string): string {
 function attachFulfilmentSummary(): Product[] {
   return RAW_PRODUCTS.map((raw) => {
     const partner = SUPPLIER_PARTNERS[raw.supplierId];
-    const partnerSupportsCod = Boolean(partner && partner.active && partner.supportsCod);
-    const effectiveCod = raw.codEligibleByProduct && partnerSupportsCod;
-
-    let codExplanation =
-      'Eligible for COD check — final availability is verified at checkout by PIN code, shipping method, and order value.';
-    if (!partnerSupportsCod) {
-      codExplanation = partner?.codNote ?? 'This fulfilment partner requires prepaid UPI.';
-    } else if (!raw.codEligibleByProduct) {
-      codExplanation = 'Prepaid UPI only — this specific product is excluded from Cash on Delivery.';
-    }
-
-    const freeDeliveryEligible = raw.price >= (partner?.freeShippingThresholdInr ?? 999);
+    const codDecision = resolveProductCodEligibility({
+      supplierId: raw.supplierId,
+      adapterKey: partner?.adapterKey,
+      isDemoSupplier: partner?.isDemoSupplier ?? true,
+      supplierVerificationStatus: partner?.verificationStatus ?? 'demo_reference',
+      supplierSupportsCod: Boolean(partner && partner.active && partner.supportsCod),
+      codEligibleByProduct: raw.codEligibleByProduct,
+    });
 
     return {
       ...raw,
+      isDemoData: true,
+      dataSource: 'demo',
       fulfilmentSummary: {
-        partnerLabel: partner?.name ?? 'SKART Partner Hub',
+        partnerLabel: partner?.name ?? 'SKART Reference Hub',
         fulfilmentTypeLabel: getFulfilmentTypeLabel(partner?.adapterKey),
         supportedShippingMethodIds: partner?.supportedShippingMethodIds ?? ['ship-standard-ground'],
         estimatedDaysMin: partner?.baseDeliveryDaysMin ?? 3,
         estimatedDaysMax: partner?.baseDeliveryDaysMax ?? 6,
-        supportsCod: effectiveCod,
-        codExplanation,
+        supportsCod: codDecision.supportsCod,
+        codExplanation: codDecision.codExplanation,
         returnWindowDays: partner?.returnWindowDays ?? 7,
-        freeDeliveryEligible,
-        shippingChargeInr: freeDeliveryEligible ? 0 : (partner?.shippingFeeInr ?? 79),
+        freeDeliveryEligible: false,
+        shippingChargeInr: 0,
+        shippingChargeKnown: false,
       },
     };
   });

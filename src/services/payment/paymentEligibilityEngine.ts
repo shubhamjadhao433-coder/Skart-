@@ -9,6 +9,13 @@ import type {
   ShippingMethod,
 } from '../../types/payment';
 import type { Product } from '../../types/product';
+import type { SupplierPartner } from '../../types/supplier';
+import { classifySupplierVerification } from '../suppliers/supplierEligibility';
+import {
+  DEFAULT_SHIPPING_CONFIG_SETTINGS,
+  resolvePincodeServiceability,
+  type ShippingConfigSettings,
+} from '../shipping/shippingEngine';
 
 export interface EvaluatePaymentEligibilityInput {
   cartItems: CartItem[];
@@ -19,6 +26,8 @@ export interface EvaluatePaymentEligibilityInput {
   adminSettings?: AdminCodSettings;
   shippingMethods?: ShippingMethod[];
   pincodeRules?: Record<string, PincodeRule>;
+  suppliers?: Record<string, SupplierPartner>;
+  shippingConfig?: ShippingConfigSettings;
 }
 
 /**
@@ -26,7 +35,7 @@ export interface EvaluatePaymentEligibilityInput {
  *
  * CRITICAL SECURITY INVARIANT:
  * This frontend check guides UX only. Every order MUST be re-evaluated server-side
- * inside Firebase Cloud Functions against authoritative Firestore records before
+ * inside Express/Cloud Functions against authoritative Firestore records before
  * accepting COD or charging prepaid payments.
  *
  * COD is displayed as selectable ONLY when ALL 7 checks pass simultaneously:
@@ -50,12 +59,15 @@ export function evaluatePaymentEligibility(
     adminSettings = DEFAULT_ADMIN_COD_SETTINGS,
     shippingMethods = SHIPPING_METHODS,
     pincodeRules = PINCODE_RULES,
+    suppliers = SUPPLIER_PARTNERS,
+    shippingConfig = DEFAULT_SHIPPING_CONFIG_SETTINGS,
   } = input;
 
   const cleanedPin = pincode.replace(/\D/g, '').trim();
   const productMap = new Map(products.map((p) => [p.id, p]));
   const shippingMethod = shippingMethods.find((m) => m.id === shippingMethodId && m.active) ?? null;
   const pinRule = cleanedPin.length === 6 ? pincodeRules[cleanedPin] : undefined;
+  const pinServiceability = resolvePincodeServiceability(cleanedPin, pincodeRules, shippingConfig);
 
   const uniqueItems: Product[] = [];
   const seen = new Set<string>();
@@ -97,46 +109,46 @@ export function evaluatePaymentEligibility(
     }
   }
 
-  // Check 2: PIN code serviceability
-  let pinServiceablePassed = false;
-  let pinServiceableReason = 'Enter a valid 6-digit delivery PIN code to verify serviceability.';
-  if (cleanedPin.length === 6) {
-    if (pinRule && pinRule.serviceable) {
-      pinServiceablePassed = true;
-      pinServiceableReason = `Delivery verified for ${pinRule.city}, ${pinRule.state} (${cleanedPin}).`;
-    } else if (pinRule && !pinRule.serviceable) {
-      pinServiceableReason = `PIN code ${cleanedPin} is currently unserviceable.`;
-    } else {
-      pinServiceableReason = adminSettings.requireVerifiedPincode
-        ? `PIN code ${cleanedPin} is not yet verified in the COD directory (server check required).`
-        : `PIN code ${cleanedPin} accepted with standard service check pending.`;
-      pinServiceablePassed = !adminSettings.requireVerifiedPincode;
-    }
-  }
+  // Check 2: PIN code serviceability (supports India-wide delivery when valid & unblocked)
+  const pinServiceablePassed = pinServiceability.serviceable;
+  const pinServiceableReason = pinServiceability.reason;
 
-  // Check 3: PIN-code-specific COD support
+  // Check 3: PIN-code-specific COD support (never assumed for unverified PINs)
   let pinCodPassed = false;
   let pinCodReason = 'PIN code COD check requires a verified serviceable PIN code.';
-  if (cleanedPin.length === 6 && pinRule && pinRule.serviceable) {
+  if (pinServiceability.serviceable && pinRule && pinRule.serviceable) {
     if (pinRule.supportsCod) {
       pinCodPassed = true;
       pinCodReason = `Courier COD supported at ${cleanedPin} (max ₹${pinRule.codMaxAmountInr.toLocaleString('en-IN')}).`;
     } else {
-      pinCodReason = pinRule.note ?? `COD is unavailable at PIN code ${cleanedPin}; prepaid UPI required.`;
+      pinCodReason = pinRule.note ?? `COD is unavailable at PIN code ${cleanedPin}; prepaid payment required.`;
     }
+  } else if (pinServiceability.serviceable) {
+    pinCodReason = adminSettings.requireVerifiedPincode
+      ? `PIN code ${cleanedPin} (${pinServiceability.state}) is serviceable for Prepaid orders, but not yet verified for Cash on Delivery.`
+      : `COD is unavailable at unverified PIN code ${cleanedPin}; prepaid payment required.`;
   }
 
-  // Check 4: Supplier-specific COD eligibility
+  // Check 4: Supplier-specific COD eligibility (fail-closed for demo, CJ, and unverified suppliers)
   let supplierCodPassed = uniqueItems.length > 0;
   let supplierCodReason =
     uniqueItems.length > 0
-      ? 'All fulfilment partners for your cart support COD.'
+      ? 'All verified fulfilment partners for your cart support COD.'
       : 'Add items to evaluate supplier COD support.';
   for (const p of uniqueItems) {
-    const partner = SUPPLIER_PARTNERS[p.supplierId];
-    if (!partner || !partner.active || !partner.supportsCod) {
+    const partner = suppliers[p.supplierId];
+    const verification = classifySupplierVerification({
+      supplierId: p.supplierId,
+      adapterKey: partner?.adapterKey,
+      isDemoSupplier: partner?.isDemoSupplier ?? (!partner && p.isDemoData === true),
+      verificationStatus: partner?.verificationStatus,
+      supportsCod: partner?.supportsCod,
+    });
+    if (!partner || !partner.active || !verification.codAllowedBySupplier) {
       supplierCodPassed = false;
-      const msg = partner?.codNote ?? 'Supplier fulfilment partner requires prepaid UPI.';
+      const msg = partner?.codNote && !verification.isVerified
+        ? partner.codNote
+        : verification.codReason;
       supplierCodReason = `${p.name}: ${msg}`;
       addItemFailure(p, msg);
     }

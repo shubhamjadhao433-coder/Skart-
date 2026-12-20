@@ -26,7 +26,37 @@ import {
 } from 'firebase/firestore';
 import { DEFAULT_LOCATION, DELIVERY_LOCATIONS } from '../data/locations';
 import { auth, db, handleFirestoreError, OperationType, testConnection } from '../lib/firebase';
-import { fetchCatalogFromFirestore } from '../services/firestoreCatalogService';
+import type { QueryDocumentSnapshot } from 'firebase/firestore';
+import {
+  fetchCatalogFromFirestore,
+  fetchCatalogPageFromFirestore,
+  fetchProductsByIdsFromFirestore,
+  fetchPublicShippingAndCodConfig,
+} from '../services/firestoreCatalogService';
+import { fetchCustomerPayments } from '../services/payment/razorpayClient';
+import {
+  DEFAULT_ADMIN_COD_SETTINGS,
+  PINCODE_RULES,
+  SHIPPING_METHODS,
+} from '../data/shippingAndCod';
+import type { AdminCodSettings, PincodeRule, ShippingMethod } from '../types/payment';
+import {
+  DEFAULT_SHIPPING_CONFIG_SETTINGS,
+  resolvePincodeServiceability,
+  validateIndiaPinCode,
+  type PincodeServiceabilityDecision,
+  type ShippingConfigSettings,
+} from '../services/shipping/shippingEngine';
+import {
+  partitionCartItems,
+  removeUnavailableItemsFromCart,
+  type CartPartitionResult,
+  type RemoteProductLookupIssue,
+} from '../utils/cartValidation';
+import {
+  DEFAULT_CATALOG_PAGE_SIZE,
+  mergeUniqueProducts,
+} from '../utils/catalogPagination';
 import { buildDemoOrder } from '../services/orderService';
 import type {
   CartItem,
@@ -89,15 +119,31 @@ interface StoreContextValue {
   catalogSource: 'firestore' | 'error';
   catalogError: string | null;
   catalogLoading: boolean;
+  catalogLoadingMore: boolean;
+  catalogHasMore: boolean;
+  loadMoreCatalog: () => Promise<void>;
   refreshCatalog: () => Promise<void>;
   pathname: string;
   searchQuery: string;
   navigate: (to: string) => void;
   location: DeliveryLocation;
   locations: DeliveryLocation[];
+  locationServiceability: PincodeServiceabilityDecision;
   setLocationById: (id: string) => void;
+  setDeliveryPincode: (
+    pincode: string,
+    cityLabel?: string
+  ) => { ok: boolean; error?: string; decision?: PincodeServiceabilityDecision };
+  shippingMethods: ShippingMethod[];
+  pincodeRules: Record<string, PincodeRule>;
+  codSettings: AdminCodSettings;
+  shippingConfig: ShippingConfigSettings;
+  refreshShippingConfig: () => Promise<void>;
   cartItems: CartItem[];
   cartCount: number;
+  cartSyncing: boolean;
+  cartValidation: CartPartitionResult;
+  removeUnavailableCartItems: () => void;
   addToCart: (productId: string, color?: string, size?: string, quantity?: number, silent?: boolean) => void;
   updateCartQuantity: (key: string, quantity: number) => void;
   removeFromCart: (key: string) => void;
@@ -182,6 +228,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [catalogSource, setCatalogSource] = useState<'firestore' | 'error'>('firestore');
   const [catalogError, setCatalogError] = useState<string | null>(null);
   const [catalogLoading, setCatalogLoading] = useState<boolean>(true);
+  const [catalogLoadingMore, setCatalogLoadingMore] = useState<boolean>(false);
+  const [catalogHasMore, setCatalogHasMore] = useState<boolean>(false);
+  const [catalogCursor, setCatalogCursor] = useState<QueryDocumentSnapshot | null>(null);
 
   const productMap = useMemo(() => new Map(products.map((p) => [p.id, p])), [products]);
 
@@ -215,12 +264,33 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [isFirebaseAdmin, setIsFirebaseAdmin] = useState(false);
   const [profileRecord, setProfileRecord] = useState<DemoUser | null>(null);
 
+  const [shippingMethods, setShippingMethods] = useState<ShippingMethod[]>(SHIPPING_METHODS);
+  const [pincodeRules, setPincodeRules] = useState<Record<string, PincodeRule>>(PINCODE_RULES);
+  const [codSettings, setCodSettings] = useState<AdminCodSettings>(DEFAULT_ADMIN_COD_SETTINGS);
+  const [shippingConfig, setShippingConfig] = useState<ShippingConfigSettings>(
+    DEFAULT_SHIPPING_CONFIG_SETTINGS
+  );
+  const [cartProductIssues, setCartProductIssues] = useState<
+    Record<string, RemoteProductLookupIssue>
+  >({});
+  const [cartSyncing, setCartSyncing] = useState(false);
+
+  const refreshShippingConfig = useCallback(async () => {
+    const cfg = await fetchPublicShippingAndCodConfig();
+    setShippingMethods(cfg.shippingMethods);
+    setPincodeRules(cfg.pincodeRules);
+    setCodSettings(cfg.codSettings);
+    setShippingConfig(cfg.shippingConfig);
+  }, []);
+
   const refreshCatalog = useCallback(async () => {
     setCatalogLoading(true);
     try {
-      const result = await fetchCatalogFromFirestore();
+      const result = await fetchCatalogFromFirestore(DEFAULT_CATALOG_PAGE_SIZE);
       setCategories(result.categories);
-      setProducts(result.products);
+      setProducts(mergeUniqueProducts([], result.products));
+      setCatalogCursor(result.nextCursor);
+      setCatalogHasMore(result.hasMore);
       setCatalogSource(result.source);
       setCatalogError(result.errorMessage ?? null);
     } finally {
@@ -228,11 +298,74 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
-  // Verify Firestore connectivity and fetch catalog from Firestore on boot
+  const loadMoreCatalog = useCallback(async () => {
+    if (catalogLoadingMore || !catalogHasMore || !catalogCursor) return;
+    setCatalogLoadingMore(true);
+    try {
+      const page = await fetchCatalogPageFromFirestore({
+        pageSize: DEFAULT_CATALOG_PAGE_SIZE,
+        category: 'all',
+        sortBy: 'featured',
+        cursor: catalogCursor,
+      });
+      if (page.source === 'error') {
+        setCatalogError(page.errorMessage ?? 'Unable to load more products.');
+        return;
+      }
+      setProducts((prev) => mergeUniqueProducts(prev, page.products));
+      setCatalogCursor(page.nextCursor);
+      setCatalogHasMore(page.hasMore);
+      setCatalogError(null);
+    } finally {
+      setCatalogLoadingMore(false);
+    }
+  }, [catalogCursor, catalogHasMore, catalogLoadingMore]);
+
+  // Verify Firestore connectivity and fetch catalog + shipping config on boot
   useEffect(() => {
     void testConnection();
     void refreshCatalog();
-  }, [refreshCatalog]);
+    void refreshShippingConfig();
+  }, [refreshCatalog, refreshShippingConfig]);
+
+  // Hydrate any cart product IDs missing from page-1 products directly from Firestore,
+  // and classify legacy/deleted/unpublished IDs (such as stale demo IDs) without fabricating records.
+  useEffect(() => {
+    if (catalogLoading || cartItems.length === 0) return;
+    const missingIds = Array.from(
+      new Set(
+        cartItems
+          .map((item) => item.productId.trim())
+          .filter(
+            (id) =>
+              id.length > 0 &&
+              !productMap.has(id) &&
+              !Object.prototype.hasOwnProperty.call(cartProductIssues, id)
+          )
+      )
+    );
+    if (missingIds.length === 0) return;
+
+    let cancelled = false;
+    setCartSyncing(true);
+    void fetchProductsByIdsFromFirestore(missingIds)
+      .then(({ resolvedProducts, issues }) => {
+        if (cancelled) return;
+        if (resolvedProducts.length > 0) {
+          setProducts((prev) => mergeUniqueProducts(prev, resolvedProducts));
+        }
+        if (Object.keys(issues).length > 0) {
+          setCartProductIssues((prev) => ({ ...prev, ...issues }));
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setCartSyncing(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [cartItems, cartProductIssues, catalogLoading, productMap]);
 
   // Persist user's entire cart array into top-level `carts/{uid}`
   const persistCartToFirestore = useCallback(
@@ -550,12 +683,82 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           });
         }
 
-        if (remoteOrders.length > 0) {
-          remoteOrders.sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+        const verifiedPayments = await fetchCustomerPayments().catch(() => []);
+        const paymentOrders: Order[] = verifiedPayments
+          .filter((p) => p.orderStatus === 'confirmed' || p.status === 'captured')
+          .map((p) => ({
+            orderId: p.orderId,
+            createdAt: p.verifiedAtIso ?? p.createdAtIso,
+            userId: uid,
+            isDemoOrder: false,
+            storageSource: 'firestore',
+            serverVerified: true,
+            paymentMethod: 'upi',
+            paymentStatus: 'Verified Paid',
+            paymentId: p.paymentId,
+            razorpayOrderId: p.razorpayOrderId,
+            razorpayPaymentId: p.razorpayPaymentId ?? undefined,
+            supplierFulfilmentStatus: p.supplierFulfilmentStatus,
+            status: 'Awaiting Fulfilment',
+            estimatedDeliveryRange: 'Verified online order',
+            customer: {
+              fullName: p.customerName || name,
+              phone,
+              email: p.customerEmail || email,
+              street: street || 'Verified checkout address',
+              city: city || 'India',
+              state: state || 'India',
+              pincode: pincode || '400001',
+            },
+            items: p.itemSummary.map((it) => ({
+              productId: it.productId,
+              slug: '',
+              name: it.name,
+              brand: 'SKART',
+              color: it.color,
+              size: it.size,
+              quantity: it.quantity,
+              unitPrice: it.unitPriceInr,
+              lineTotal: it.lineTotalInr,
+              partnerLabel: p.hasCjItems ? 'CJdropshipping' : 'Domestic Partner',
+              codSupported: false,
+            })),
+            pricing: {
+              subtotal: p.pricing.subtotalInr,
+              mrpTotal: p.pricing.subtotalInr + p.pricing.discountSavingsInr,
+              discountSavings: p.pricing.discountSavingsInr,
+              deliveryCharge: p.pricing.shippingChargeInr,
+              codHandlingFee: 0,
+              grandTotal: p.pricing.totalAmountInr,
+            },
+            timeline: [
+              {
+                status: 'Verified Paid',
+                timestamp: new Date(p.verifiedAtIso ?? p.createdAtIso).toLocaleString('en-IN'),
+                note: `Razorpay payment ${p.razorpayPaymentId ?? ''} verified via HMAC SHA-256.`,
+                completed: true,
+              },
+              {
+                status: 'Awaiting Fulfilment',
+                timestamp: 'Queued for Admin / Supplier Review',
+                note: 'Payment confirmed; awaiting controlled supplier dispatch.',
+                completed: true,
+              },
+            ],
+          }));
+
+        const combinedRemote = [...paymentOrders, ...remoteOrders];
+        if (combinedRemote.length > 0) {
+          combinedRemote.sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
+          const deduped = new Map<string, Order>();
+          for (const ord of combinedRemote) {
+            if (!deduped.has(ord.orderId)) deduped.set(ord.orderId, ord);
+          }
+          const remoteList = Array.from(deduped.values());
           setOrders((prev) => {
-            const ids = new Set(remoteOrders.map((o) => o.orderId));
+            const ids = new Set(remoteList.map((o) => o.orderId));
             const localOnly = prev.filter((o) => !ids.has(o.orderId));
-            return [...remoteOrders, ...localOnly];
+            return [...remoteList, ...localOnly];
           });
         }
       } catch (err) {
@@ -645,9 +848,29 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const dismissToast = useCallback(() => setToast(null), []);
 
-  const location = useMemo(
-    () => DELIVERY_LOCATIONS.find((l) => l.id === locationId) ?? DEFAULT_LOCATION,
-    [locationId]
+  const location = useMemo<DeliveryLocation>(() => {
+    const preset = DELIVERY_LOCATIONS.find((l) => l.id === locationId);
+    if (preset) return preset;
+    if (locationId.startsWith('pin:')) {
+      const [, rawPin = '', ...labelParts] = locationId.split(':');
+      const customLabel = labelParts.join(':').trim();
+      const decision = resolvePincodeServiceability(rawPin, pincodeRules, shippingConfig);
+      if (decision.valid) {
+        return {
+          id: locationId,
+          city: customLabel || decision.city || decision.state,
+          state: decision.state,
+          pincode: decision.pincode,
+          deliverySpeedDaysOffset: decision.deliveryDaysOffset,
+        };
+      }
+    }
+    return DEFAULT_LOCATION;
+  }, [locationId, pincodeRules, shippingConfig]);
+
+  const locationServiceability = useMemo(
+    () => resolvePincodeServiceability(location.pincode, pincodeRules, shippingConfig),
+    [location.pincode, pincodeRules, shippingConfig]
   );
 
   const setLocationById = useCallback(
@@ -655,10 +878,75 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       const next = DELIVERY_LOCATIONS.find((l) => l.id === id);
       if (!next) return;
       setLocationId(next.id);
-      showToast(`Delivery location updated to ${next.city} (${next.pincode})`, 'info');
+      showToast(`Delivery PIN updated to ${next.city} (${next.pincode})`, 'info');
     },
     [showToast]
   );
+
+  const setDeliveryPincode = useCallback(
+    (rawPincode: string, cityLabel?: string) => {
+      const check = validateIndiaPinCode(rawPincode);
+      if (!check.valid) {
+        return { ok: false, error: check.error };
+      }
+      const decision = resolvePincodeServiceability(check.pincode, pincodeRules, shippingConfig);
+      const label = (cityLabel?.trim() || decision.city || decision.state).replace(/:/g, ' ');
+      setLocationId(`pin:${check.pincode}:${label}`);
+      if (decision.serviceable) {
+        showToast(`Delivery PIN set to ${check.pincode} (${decision.state})`, 'info');
+      } else {
+        showToast(decision.reason, 'error');
+      }
+      return { ok: true, decision };
+    },
+    [pincodeRules, shippingConfig, showToast]
+  );
+
+  const effectiveCartSyncing =
+    catalogLoading ||
+    cartSyncing ||
+    cartItems.some((item) => {
+      const id = item.productId.trim();
+      return (
+        id.length > 0 &&
+        !productMap.has(id) &&
+        !Object.prototype.hasOwnProperty.call(cartProductIssues, id)
+      );
+    });
+
+  const cartValidation = useMemo(
+    () =>
+      effectiveCartSyncing
+        ? {
+            validItems: [],
+            unavailableItems: [],
+            validCartItems: [],
+            totalValidUnits: 0,
+            hasUnavailableItems: false,
+          }
+        : partitionCartItems(cartItems, products, cartProductIssues),
+    [cartItems, cartProductIssues, effectiveCartSyncing, products]
+  );
+
+  const removeUnavailableCartItems = useCallback(() => {
+    if (cartValidation.unavailableItems.length === 0) return;
+    const badIds = new Set<string>();
+    cartValidation.unavailableItems.forEach((item) => {
+      badIds.add(item.cartItem.key);
+      badIds.add(item.cartItem.productId);
+    });
+    setCartItems((prev) => {
+      const next = removeUnavailableItemsFromCart(prev, badIds);
+      if (firebaseUser) void persistCartToFirestore(firebaseUser.uid, next);
+      return next;
+    });
+    setCartProductIssues((prev) => {
+      const copy = { ...prev };
+      badIds.forEach((id) => delete copy[id]);
+      return copy;
+    });
+    showToast('Removed unavailable item(s). Valid items kept in cart.', 'info');
+  }, [cartValidation.unavailableItems, firebaseUser, persistCartToFirestore, showToast]);
 
   const addToCart = useCallback(
     (productId: string, color?: string, size?: string, quantity = 1, silent = false) => {
@@ -1122,15 +1410,28 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     catalogSource,
     catalogError,
     catalogLoading,
+    catalogLoadingMore,
+    catalogHasMore,
+    loadMoreCatalog,
     refreshCatalog,
     pathname: parsedUrl.pathname,
     searchQuery: parsedUrl.searchQuery,
     navigate,
     location,
     locations: DELIVERY_LOCATIONS,
+    locationServiceability,
     setLocationById,
+    setDeliveryPincode,
+    shippingMethods,
+    pincodeRules,
+    codSettings,
+    shippingConfig,
+    refreshShippingConfig,
     cartItems,
     cartCount,
+    cartSyncing: effectiveCartSyncing,
+    cartValidation,
+    removeUnavailableCartItems,
     addToCart,
     updateCartQuantity,
     removeFromCart,

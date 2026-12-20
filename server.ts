@@ -49,7 +49,14 @@ import {
   fetchCjProductVariantsNormalized,
   fetchCjReachableCountriesNormalized,
 } from './src/services/suppliers/adapters/cjdropshippingAdapter.ts';
-import { isAllowedCjImageUrl } from './src/services/suppliers/cjProductImport.ts';
+import { isAllowedCjImageUrl, isProductVisibleOnStorefront } from './src/services/suppliers/cjProductImport.ts';
+import { isCjSupplier } from './src/services/suppliers/supplierEligibility.ts';
+import {
+  DEFAULT_SHIPPING_CONFIG_SETTINGS,
+  evaluateCartShipping,
+  validateIndiaPinCode,
+  type ShippingConfigSettings,
+} from './src/services/shipping/shippingEngine.ts';
 import {
   clampDiagnosticDiscoveryLimit,
   evaluateCjLiveDiagnostics,
@@ -57,6 +64,31 @@ import {
   type CjLiveDiagnosticsSnapshot,
 } from './src/services/suppliers/cjDiagnostics.ts';
 import { SupplierIntegrationError } from './src/services/suppliers/errors.ts';
+import { DEFAULT_ADMIN_COD_SETTINGS, PINCODE_RULES, SHIPPING_METHODS } from './src/data/shippingAndCod.ts';
+import type { AdminCodSettings, PincodeRule, ShippingMethod } from './src/types/payment.ts';
+import type { Product } from './src/types/product.ts';
+import type {
+  CreatePaymentOrderRequest,
+  RefundPaymentRequest,
+  VerifyPaymentRequest,
+} from './src/types/paymentGateway.ts';
+import {
+  PaymentGatewayError,
+  PaymentLedgerStore,
+  buildPaymentOrderIdempotencyKey,
+  computeServerOrderPricing,
+  createRazorpayGatewayClient,
+  createSlidingWindowRateLimiter,
+  deriveWebhookEventId,
+  generateInternalOrderId,
+  generateInternalPaymentId,
+  redactRazorpaySecrets,
+  resolveRazorpayConfig,
+  toPublicRazorpayConfig,
+  validateDeliveryAddress,
+  verifyRazorpayWebhookSignature,
+  type CatalogProductForPricing,
+} from './src/services/payment/razorpayCore.ts';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -379,10 +411,1002 @@ function summarizeCategoryCounts(categories: FlattenedCjCategory[]) {
   return { level1, level2, level3 };
 }
 
+// Server-only payment ledger & rate limiters (never stores or returns secrets)
+const paymentLedger = new PaymentLedgerStore();
+const createOrderRateLimiter = createSlidingWindowRateLimiter({
+  windowMs: 60 * 1000,
+  maxRequests: 15,
+});
+const verifyPaymentRateLimiter = createSlidingWindowRateLimiter({
+  windowMs: 60 * 1000,
+  maxRequests: 30,
+});
+const refundRateLimiter = createSlidingWindowRateLimiter({
+  windowMs: 60 * 1000,
+  maxRequests: 10,
+});
+
+interface VerifiedCustomerRequest extends Request {
+  userUid?: string;
+  userEmail?: string;
+  userEmailVerified?: boolean;
+  isAdmin?: boolean;
+  bearerToken?: string;
+}
+
+async function verifyCustomerBearer(
+  req: VerifiedCustomerRequest,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const authHeader = req.headers.authorization ?? '';
+    const match = authHeader.match(/^Bearer\s+(.+)$/i);
+    if (!match?.[1]) {
+      res.status(401).json({ errorCode: 'UNAUTHORIZED', error: 'Customer sign-in required.' });
+      return;
+    }
+    const idToken = match[1].trim();
+    const lookupRes = await fetch(
+      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(firebaseConfig.apiKey)}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken }),
+      }
+    );
+    if (!lookupRes.ok) {
+      res.status(401).json({ errorCode: 'INVALID_TOKEN', error: 'Invalid or expired authentication token.' });
+      return;
+    }
+    const lookupJson = (await lookupRes.json()) as {
+      users?: Array<{ localId?: string; email?: string; emailVerified?: boolean }>;
+    };
+    const user = lookupJson.users?.[0];
+    if (!user?.localId) {
+      res.status(401).json({ errorCode: 'INVALID_TOKEN', error: 'Unable to resolve authenticated user.' });
+      return;
+    }
+
+    let isAdmin = user.emailVerified === true && user.email === BOOTSTRAP_ADMIN_EMAIL;
+    if (!isAdmin && user.emailVerified === true) {
+      const adminDocUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+        firebaseConfig.projectId
+      )}/databases/${encodeURIComponent(firebaseConfig.firestoreDatabaseId)}/documents/admins/${encodeURIComponent(
+        user.localId
+      )}`;
+      const adminRes = await fetch(adminDocUrl, {
+        headers: { Authorization: `Bearer ${idToken}` },
+      });
+      isAdmin = adminRes.ok;
+    }
+
+    req.userUid = user.localId;
+    req.userEmail = user.email ?? '';
+    req.userEmailVerified = user.emailVerified === true;
+    req.isAdmin = isAdmin;
+    req.bearerToken = idToken;
+    next();
+  } catch {
+    res.status(502).json({ errorCode: 'AUTH_CHECK_FAILED', error: 'Could not verify authentication session.' });
+  }
+}
+
+function decodeFirestoreValue(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object') return null;
+  const v = raw as Record<string, unknown>;
+  if ('stringValue' in v) return v.stringValue;
+  if ('booleanValue' in v) return v.booleanValue;
+  if ('integerValue' in v) return Number(v.integerValue);
+  if ('doubleValue' in v) return Number(v.doubleValue);
+  if ('nullValue' in v) return null;
+  if ('timestampValue' in v) return v.timestampValue;
+  if ('arrayValue' in v) {
+    const arr = (v.arrayValue as { values?: unknown[] })?.values ?? [];
+    return arr.map((item) => decodeFirestoreValue(item));
+  }
+  if ('mapValue' in v) {
+    const fields = (v.mapValue as { fields?: Record<string, unknown> })?.fields ?? {};
+    const out: Record<string, unknown> = {};
+    for (const [k, fv] of Object.entries(fields)) {
+      out[k] = decodeFirestoreValue(fv);
+    }
+    return out;
+  }
+  return null;
+}
+
+async function fetchFirestoreDocumentRest(
+  collectionName: string,
+  docId: string,
+  bearerToken?: string
+): Promise<Record<string, unknown> | null> {
+  const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+    firebaseConfig.projectId
+  )}/databases/${encodeURIComponent(firebaseConfig.firestoreDatabaseId)}/documents/${encodeURIComponent(
+    collectionName
+  )}/${encodeURIComponent(docId)}`;
+  const res = await fetch(url, {
+    headers: bearerToken ? { Authorization: `Bearer ${bearerToken}` } : undefined,
+  });
+  if (res.status === 404) return null;
+  if (!res.ok) return null;
+  const json = (await res.json()) as { fields?: Record<string, unknown> };
+  if (!json.fields) return null;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(json.fields)) {
+    out[k] = decodeFirestoreValue(v);
+  }
+  return out;
+}
+
+async function fetchProductCanonicalRest(
+  requestedId: string,
+  bearerToken?: string
+): Promise<{ docId: string; data: Record<string, unknown> } | null> {
+  const cleanId = requestedId.trim();
+  if (!cleanId) return null;
+
+  const direct = await fetchFirestoreDocumentRest('products', cleanId, bearerToken);
+  if (direct) {
+    return { docId: cleanId, data: direct };
+  }
+
+  // Fallback REST structured query on slug or productId field for canonical product lookup
+  const runFieldQuery = async (fieldPath: 'slug' | 'productId') => {
+    const queryUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(
+      firebaseConfig.projectId
+    )}/databases/${encodeURIComponent(firebaseConfig.firestoreDatabaseId)}/documents:runQuery`;
+    const res = await fetch(queryUrl, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(bearerToken ? { Authorization: `Bearer ${bearerToken}` } : {}),
+      },
+      body: JSON.stringify({
+        structuredQuery: {
+          from: [{ collectionId: 'products' }],
+          where: {
+            compositeFilter: {
+              op: 'AND',
+              filters: [
+                {
+                  fieldFilter: {
+                    field: { fieldPath: 'isActive' },
+                    op: 'EQUAL',
+                    value: { booleanValue: true },
+                  },
+                },
+                {
+                  fieldFilter: {
+                    field: { fieldPath },
+                    op: 'EQUAL',
+                    value: { stringValue: cleanId },
+                  },
+                },
+              ],
+            },
+          },
+          limit: 1,
+        },
+      }),
+    });
+    if (!res.ok) return null;
+    const rows = (await res.json()) as Array<{
+      document?: { name?: string; fields?: Record<string, unknown> };
+    }>;
+    const docEntry = rows.find((r) => r.document?.fields);
+    if (!docEntry?.document?.fields) return null;
+    const docName = docEntry.document.name ?? '';
+    const extractedId = docName.split('/').pop() || cleanId;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(docEntry.document.fields)) {
+      out[k] = decodeFirestoreValue(v);
+    }
+    return { docId: extractedId, data: out };
+  };
+
+  return (await runFieldQuery('slug')) ?? (await runFieldQuery('productId'));
+}
+
+async function loadShippingAndCodAuthoritative(params: {
+  pincode: string;
+  shippingMethodId: string;
+  bearerToken?: string;
+}): Promise<{
+  shippingMethod: ShippingMethod | null;
+  shippingConfig: ShippingConfigSettings;
+  codSettings: AdminCodSettings;
+  pincodeRules: Record<string, PincodeRule>;
+}> {
+  const cleanMethodId = params.shippingMethodId.trim();
+  const cleanPin = params.pincode.replace(/\D/g, '').trim();
+
+  const [remoteShipMethod, remoteShipConfig, remoteCodPolicy, remotePinRule] = await Promise.all([
+    cleanMethodId ? fetchFirestoreDocumentRest('shippingMethods', cleanMethodId, params.bearerToken) : Promise.resolve(null),
+    fetchFirestoreDocumentRest('settings', 'shipping_config', params.bearerToken),
+    fetchFirestoreDocumentRest('settings', 'cod_policy', params.bearerToken),
+    cleanPin.length === 6 ? fetchFirestoreDocumentRest('pincodeRules', cleanPin, params.bearerToken) : Promise.resolve(null),
+  ]);
+
+  let shippingMethod: ShippingMethod | null = null;
+  if (remoteShipMethod && typeof remoteShipMethod.baseChargeInr === 'number') {
+    shippingMethod = {
+      id: cleanMethodId,
+      name: String(remoteShipMethod.name ?? cleanMethodId),
+      description: String(remoteShipMethod.description ?? ''),
+      carrierLabel: String(remoteShipMethod.carrierLabel ?? ''),
+      supportsCod: remoteShipMethod.supportsCod === true,
+      baseChargeInr: Number(remoteShipMethod.baseChargeInr),
+      freeAboveInr: typeof remoteShipMethod.freeAboveInr === 'number' ? remoteShipMethod.freeAboveInr : null,
+      estimatedDaysMin: Number(remoteShipMethod.estimatedDaysMin ?? 3),
+      estimatedDaysMax: Number(remoteShipMethod.estimatedDaysMax ?? 7),
+      isCrossBorder: remoteShipMethod.isCrossBorder === true,
+      active: remoteShipMethod.active !== false,
+    };
+  } else {
+    shippingMethod = SHIPPING_METHODS.find((m) => m.id === cleanMethodId) ?? null;
+  }
+
+  const shippingConfig: ShippingConfigSettings = remoteShipConfig
+    ? {
+        ...DEFAULT_SHIPPING_CONFIG_SETTINGS,
+        indiaWideEnabled: remoteShipConfig.indiaWideEnabled !== false,
+        requireStrictPincodeAllowlist: remoteShipConfig.requireStrictPincodeAllowlist === true,
+        serviceableIndiaRegions: Array.isArray(remoteShipConfig.serviceableIndiaRegions)
+          ? remoteShipConfig.serviceableIndiaRegions.map(String)
+          : ['ALL'],
+        blockedStates: Array.isArray(remoteShipConfig.blockedStates)
+          ? remoteShipConfig.blockedStates.map(String)
+          : [],
+        blockedPincodes: Array.isArray(remoteShipConfig.blockedPincodes)
+          ? remoteShipConfig.blockedPincodes.map(String)
+          : [],
+        domesticShippingRateInr:
+          typeof remoteShipConfig.domesticShippingRateInr === 'number'
+            ? remoteShipConfig.domesticShippingRateInr
+            : 79,
+        domesticFreeShippingThresholdInr:
+          typeof remoteShipConfig.domesticFreeShippingThresholdInr === 'number'
+            ? remoteShipConfig.domesticFreeShippingThresholdInr
+            : null,
+        remoteAreaSurchargeInr:
+          typeof remoteShipConfig.remoteAreaSurchargeInr === 'number'
+            ? remoteShipConfig.remoteAreaSurchargeInr
+            : 40,
+        remoteAreaExtraDays:
+          typeof remoteShipConfig.remoteAreaExtraDays === 'number'
+            ? remoteShipConfig.remoteAreaExtraDays
+            : 2,
+        domesticEstimatedDaysMin:
+          typeof remoteShipConfig.domesticEstimatedDaysMin === 'number'
+            ? remoteShipConfig.domesticEstimatedDaysMin
+            : 3,
+        domesticEstimatedDaysMax:
+          typeof remoteShipConfig.domesticEstimatedDaysMax === 'number'
+            ? remoteShipConfig.domesticEstimatedDaysMax
+            : 6,
+        cjShippingEnabled: remoteShipConfig.cjShippingEnabled !== false,
+        cjRequireVerifiedQuote: remoteShipConfig.cjRequireVerifiedQuote === true,
+        cjFlatShippingRateInr:
+          typeof remoteShipConfig.cjFlatShippingRateInr === 'number'
+            ? remoteShipConfig.cjFlatShippingRateInr
+            : null,
+        cjEstimatedDaysMin:
+          typeof remoteShipConfig.cjEstimatedDaysMin === 'number'
+            ? remoteShipConfig.cjEstimatedDaysMin
+            : 8,
+        cjEstimatedDaysMax:
+          typeof remoteShipConfig.cjEstimatedDaysMax === 'number'
+            ? remoteShipConfig.cjEstimatedDaysMax
+            : 15,
+        supplierShippingOverrides:
+          remoteShipConfig.supplierShippingOverrides &&
+          typeof remoteShipConfig.supplierShippingOverrides === 'object'
+            ? (remoteShipConfig.supplierShippingOverrides as ShippingConfigSettings['supplierShippingOverrides'])
+            : {},
+        updatedAt:
+          typeof remoteShipConfig.updatedAt === 'string'
+            ? remoteShipConfig.updatedAt
+            : DEFAULT_SHIPPING_CONFIG_SETTINGS.updatedAt,
+      }
+    : DEFAULT_SHIPPING_CONFIG_SETTINGS;
+
+  const codSettings: AdminCodSettings = remoteCodPolicy
+    ? {
+        codEnabled: remoteCodPolicy.codEnabled !== false,
+        minOrderAmountInr:
+          typeof remoteCodPolicy.minOrderAmountInr === 'number'
+            ? remoteCodPolicy.minOrderAmountInr
+            : 199,
+        maxOrderAmountInr:
+          typeof remoteCodPolicy.maxOrderAmountInr === 'number'
+            ? remoteCodPolicy.maxOrderAmountInr
+            : 10000,
+        codHandlingFeeInr:
+          typeof remoteCodPolicy.codHandlingFeeInr === 'number'
+            ? remoteCodPolicy.codHandlingFeeInr
+            : 0,
+        requireVerifiedPincode: remoteCodPolicy.requireVerifiedPincode !== false,
+        blockedCategories: Array.isArray(remoteCodPolicy.blockedCategories)
+          ? remoteCodPolicy.blockedCategories.map(String)
+          : [],
+        blockedSupplierIds: Array.isArray(remoteCodPolicy.blockedSupplierIds)
+          ? remoteCodPolicy.blockedSupplierIds.map(String)
+          : [],
+        updatedAt:
+          typeof remoteCodPolicy.updatedAt === 'string'
+            ? remoteCodPolicy.updatedAt
+            : DEFAULT_ADMIN_COD_SETTINGS.updatedAt,
+      }
+    : DEFAULT_ADMIN_COD_SETTINGS;
+
+  const pincodeRules: Record<string, PincodeRule> = { ...PINCODE_RULES };
+  if (remotePinRule && cleanPin.length === 6) {
+    pincodeRules[cleanPin] = {
+      pincode: cleanPin,
+      city: String(remotePinRule.city ?? ''),
+      state: String(remotePinRule.state ?? ''),
+      serviceable: remotePinRule.serviceable !== false,
+      supportsCod: remotePinRule.supportsCod === true,
+      codMaxAmountInr:
+        typeof remotePinRule.codMaxAmountInr === 'number' ? remotePinRule.codMaxAmountInr : 0,
+      deliveryDaysOffset:
+        typeof remotePinRule.deliveryDaysOffset === 'number'
+          ? remotePinRule.deliveryDaysOffset
+          : 0,
+      ...(typeof remotePinRule.note === 'string' ? { note: remotePinRule.note } : {}),
+    };
+  }
+
+  return { shippingMethod, shippingConfig, codSettings, pincodeRules };
+}
+
+function sendPaymentError(res: Response, err: unknown): void {
+  if (err instanceof PaymentGatewayError) {
+    res.status(err.httpStatus).json({ errorCode: err.code, error: err.message });
+    return;
+  }
+  const message = redactRazorpaySecrets(
+    err instanceof Error ? err.message : 'Unexpected payment processing error.'
+  );
+  res.status(500).json({ errorCode: 'PAYMENT_INTERNAL_ERROR', error: message });
+}
+
 async function startServer(): Promise<void> {
   const app = express();
   app.disable('x-powered-by');
+
+  // CRITICAL: Mount Razorpay webhook BEFORE express.json() so raw body bytes remain intact for HMAC SHA-256 verification.
+  app.post(
+    '/api/payments/webhook',
+    express.raw({ type: 'application/json', limit: '256kb' }),
+    (req: Request, res: Response) => {
+      try {
+        const config = resolveRazorpayConfig(process.env);
+        if (!config.webhookSecret) {
+          res.status(503).json({
+            errorCode: 'WEBHOOK_SECRET_NOT_CONFIGURED',
+            error: 'Razorpay webhook secret is not configured on the server.',
+          });
+          return;
+        }
+
+        const rawBody = Buffer.isBuffer(req.body)
+          ? req.body
+          : Buffer.from(typeof req.body === 'string' ? req.body : '');
+        const signature = String(req.headers['x-razorpay-signature'] ?? '');
+        const valid = verifyRazorpayWebhookSignature({
+          rawBody,
+          signature,
+          webhookSecret: config.webhookSecret,
+        });
+
+        if (!valid) {
+          res.status(401).json({
+            errorCode: 'INVALID_WEBHOOK_SIGNATURE',
+            error: 'Webhook signature verification failed.',
+          });
+          return;
+        }
+
+        let payload: Record<string, unknown> = {};
+        try {
+          payload = JSON.parse(rawBody.toString('utf8')) as Record<string, unknown>;
+        } catch {
+          res.status(400).json({
+            errorCode: 'INVALID_WEBHOOK_PAYLOAD',
+            error: 'Webhook JSON body is invalid.',
+          });
+          return;
+        }
+
+        const eventType = String(payload.event ?? '').trim();
+        const headerEventId = String(req.headers['x-razorpay-event-id'] ?? '').trim();
+        const eventId = deriveWebhookEventId(rawBody, headerEventId);
+
+        const result = paymentLedger.processWebhookEvent({
+          eventId,
+          eventType,
+          payload,
+        });
+        res.status(result.ok ? 200 : 400).json(result);
+      } catch (err) {
+        sendPaymentError(res, err);
+      }
+    }
+  );
+
   app.use(express.json({ limit: '64kb' }));
+
+  // =========================================================================
+  // RAZORPAY PAYMENT GATEWAY ENDPOINTS (Server-authoritative, zero client secrets)
+  // =========================================================================
+
+  // Public non-sensitive gateway availability check
+  app.get('/api/payments/config', (_req: Request, res: Response) => {
+    const config = resolveRazorpayConfig(process.env);
+    res.json(toPublicRazorpayConfig(config));
+  });
+
+  // Public/Customer-safe server shipping & PIN serviceability quote endpoint
+  app.post('/api/shipping/quote', async (req: Request, res: Response) => {
+    try {
+      const authHeader = req.headers.authorization ?? '';
+      const bearerToken = authHeader.match(/^Bearer\s+(.+)$/i)?.[1]?.trim();
+      const body = (req.body ?? {}) as {
+        pincode?: string;
+        shippingMethodId?: string;
+        items?: Array<{ productId?: string; color?: string; size?: string; quantity?: number }>;
+      };
+      const rawPincode = String(body.pincode ?? '').trim();
+      const pinValidation = validateIndiaPinCode(rawPincode);
+      const shippingMethodId = String(body.shippingMethodId ?? 'ship-standard-ground').trim();
+      const rawItems = Array.isArray(body.items) ? body.items.slice(0, 25) : [];
+
+      const { shippingMethod, shippingConfig, codSettings, pincodeRules } =
+        await loadShippingAndCodAuthoritative({
+          pincode: pinValidation.valid ? pinValidation.pincode : rawPincode,
+          shippingMethodId,
+          bearerToken,
+        });
+
+      const uniqueIds = Array.from(
+        new Set(
+          rawItems
+            .map((it) => (typeof it?.productId === 'string' ? it.productId.trim() : ''))
+            .filter((id) => /^[A-Za-z0-9_-]{1,120}$/.test(id))
+        )
+      );
+
+      const resolvedProducts: Product[] = [];
+      const unavailableItems: Array<{ productId: string; reason: string; message: string }> = [];
+
+      await Promise.all(
+        uniqueIds.map(async (requestedId) => {
+          const found = await fetchProductCanonicalRest(requestedId, bearerToken);
+          if (!found) {
+            unavailableItems.push({
+              productId: requestedId,
+              reason: 'deleted_or_missing',
+              message: `Product "${requestedId}" does not exist in the SKART catalogue.`,
+            });
+            return;
+          }
+          const d = found.data;
+          if (d.isDemoData === true) {
+            unavailableItems.push({
+              productId: requestedId,
+              reason: 'demo_product',
+              message: `"${String(d.name ?? requestedId)}" is a demo product and cannot be ordered.`,
+            });
+            return;
+          }
+          if (!isProductVisibleOnStorefront(d)) {
+            unavailableItems.push({
+              productId: requestedId,
+              reason: 'unpublished_or_inactive',
+              message: `"${String(d.name ?? requestedId)}" is currently unpublished or unavailable.`,
+            });
+            return;
+          }
+          const sellingPrice = typeof d.sellingPrice === 'number' ? d.sellingPrice : 0;
+          const compareAtPrice = typeof d.compareAtPrice === 'number' ? d.compareAtPrice : sellingPrice;
+          const supplierId = typeof d.supplierId === 'string' ? d.supplierId : '';
+          const isCj = isCjSupplier(supplierId);
+          resolvedProducts.push({
+            id: requestedId,
+            slug: typeof d.slug === 'string' ? d.slug : found.docId,
+            name: String(d.name ?? requestedId),
+            brand: String(d.brand ?? 'SKART'),
+            category: (typeof d.categoryId === 'string' ? d.categoryId : 'electronics') as Product['category'],
+            shortDescription: '',
+            description: '',
+            highlights: [],
+            price: sellingPrice,
+            originalPrice: Math.max(sellingPrice, compareAtPrice),
+            rating: 0,
+            reviewCount: 0,
+            inStock: d.inStock !== false,
+            stockCount: typeof d.stockQuantity === 'number' ? d.stockQuantity : 0,
+            colors: [{ name: 'Standard', hex: '#111827' }],
+            sizes: ['One Size'],
+            media: [],
+            collections: [],
+            codEligibleByProduct: !isCj && d.codEligibleByProduct === true,
+            supplierId: isCj ? 'cjdropshipping' : supplierId || 'domestic_default',
+            isDemoData: false,
+            dataSource: 'firestore',
+            fulfilmentSummary: {
+              partnerLabel: typeof d.supplierRefLabel === 'string' ? d.supplierRefLabel : isCj ? 'CJdropshipping' : 'Domestic Partner',
+              fulfilmentTypeLabel: isCj ? 'Cross-Border Supplier' : 'Domestic Fulfilment',
+              supportedShippingMethodIds: Array.isArray(d.supportedShippingMethodIds)
+                ? d.supportedShippingMethodIds.map(String)
+                : ['ship-standard-ground'],
+              estimatedDaysMin: typeof d.estimatedDaysMin === 'number' ? d.estimatedDaysMin : isCj ? 8 : 3,
+              estimatedDaysMax: typeof d.estimatedDaysMax === 'number' ? d.estimatedDaysMax : isCj ? 15 : 6,
+              supportsCod: !isCj && d.supplierSupportsCod === true && d.codEligibleByProduct === true,
+              codExplanation: '',
+              returnWindowDays: 7,
+              freeDeliveryEligible: d.shippingVerified === true && d.freeDeliveryEligible === true,
+              shippingChargeInr: typeof d.shippingChargeInr === 'number' ? d.shippingChargeInr : 0,
+              shippingChargeKnown: d.shippingVerified === true && typeof d.shippingChargeInr === 'number',
+            },
+          });
+        })
+      );
+
+      const validProductSet = new Set(resolvedProducts.map((p) => p.id));
+      const validCartItems = rawItems
+        .filter((it) => typeof it.productId === 'string' && validProductSet.has(it.productId.trim()))
+        .map((it) => ({
+          key: `${it.productId}__${it.color ?? 'Standard'}__${it.size ?? 'One Size'}`,
+          productId: it.productId!.trim(),
+          color: String(it.color ?? 'Standard'),
+          size: String(it.size ?? 'One Size'),
+          quantity: Math.max(1, Math.min(20, Number(it.quantity ?? 1) || 1)),
+          addedAt: '',
+        }));
+
+      const evaluation = evaluateCartShipping({
+        cartItems: validCartItems,
+        products: resolvedProducts,
+        pincode: rawPincode,
+        selectedShippingMethod: shippingMethod,
+        shippingConfig,
+        pincodeRules,
+        codSettings,
+      });
+
+      const subtotalInr = Math.round(
+        evaluation.shipments.reduce((sum, s) => sum + s.subtotalInr, 0) * 100
+      ) / 100;
+
+      res.json({
+        ok: true,
+        ...evaluation,
+        unavailableItems,
+        subtotalInr,
+        estimatedTotalInr: Math.round((subtotalInr + evaluation.totalShippingInr) * 100) / 100,
+      });
+    } catch (err) {
+      sendPaymentError(res, err);
+    }
+  });
+
+  // Customer-only: create server-validated Razorpay order (recalculates prices from Firestore)
+  app.post(
+    '/api/payments/create-order',
+    verifyCustomerBearer,
+    async (req: VerifiedCustomerRequest, res: Response) => {
+      let acquiredKey: string | null = null;
+      try {
+        const customerUid = req.userUid!;
+        const bearerToken = req.bearerToken!;
+        const rateLimit = createOrderRateLimiter.check(`${customerUid}:${req.ip ?? 'unknown'}`);
+        if (!rateLimit.allowed) {
+          res.setHeader('Retry-After', String(rateLimit.retryAfterSec));
+          res.status(429).json({
+            errorCode: 'RATE_LIMITED',
+            error: `Too many payment order requests. Try again in ${rateLimit.retryAfterSec}s.`,
+          });
+          return;
+        }
+
+        const config = resolveRazorpayConfig(process.env);
+        if (!config.configured) {
+          res.status(503).json({
+            errorCode: 'RAZORPAY_NOT_CONFIGURED',
+            error: config.reason,
+          });
+          return;
+        }
+
+        const body = (req.body ?? {}) as Partial<CreatePaymentOrderRequest>;
+        const deliveryAddress = validateDeliveryAddress(body.deliveryAddress);
+        const rawItems = Array.isArray(body.items) ? body.items : [];
+        const shippingMethodId = String(body.shippingMethodId ?? '').trim();
+
+        if (!shippingMethodId || !/^[A-Za-z0-9_-]{1,80}$/.test(shippingMethodId)) {
+          res.status(400).json({
+            errorCode: 'INVALID_SHIPPING_METHOD',
+            error: 'A valid shipping method ID is required.',
+          });
+          return;
+        }
+
+        const { shippingMethod, shippingConfig, codSettings, pincodeRules } =
+          await loadShippingAndCodAuthoritative({
+            pincode: deliveryAddress.pincode,
+            shippingMethodId,
+            bearerToken,
+          });
+
+        // Authoritatively fetch every unique product from Firestore (never trust frontend price/name)
+        const uniqueProductIds = Array.from(
+          new Set(
+            rawItems
+              .map((it) => (typeof it?.productId === 'string' ? it.productId.trim() : ''))
+              .filter((id) => /^[A-Za-z0-9_-]{1,120}$/.test(id))
+          )
+        );
+        const catalogProducts = new Map<string, CatalogProductForPricing>();
+        await Promise.all(
+          uniqueProductIds.map(async (productId) => {
+            const found = await fetchProductCanonicalRest(productId, bearerToken);
+            if (!found) return;
+            const docData = found.data;
+            catalogProducts.set(productId, {
+              productId,
+              name: String(docData.name ?? productId),
+              sellingPrice: Number(docData.sellingPrice ?? 0),
+              compareAtPrice:
+                typeof docData.compareAtPrice === 'number' ? docData.compareAtPrice : undefined,
+              isActive: docData.isActive === true,
+              publicationStatus:
+                typeof docData.publicationStatus === 'string'
+                  ? docData.publicationStatus
+                  : undefined,
+              inStock: docData.inStock !== false,
+              stockQuantity:
+                typeof docData.stockQuantity === 'number' ? docData.stockQuantity : undefined,
+              categoryId: typeof docData.categoryId === 'string' ? docData.categoryId : undefined,
+              supplierId: typeof docData.supplierId === 'string' ? docData.supplierId : undefined,
+              adapterKey: typeof docData.adapterKey === 'string' ? docData.adapterKey : undefined,
+              supportedShippingMethodIds: Array.isArray(docData.supportedShippingMethodIds)
+                ? docData.supportedShippingMethodIds.filter((s): s is string => typeof s === 'string')
+                : undefined,
+              colors: Array.isArray(docData.colors)
+                ? (docData.colors as Array<{ name: string }>)
+                : undefined,
+              sizes: Array.isArray(docData.sizes)
+                ? docData.sizes.filter((s): s is string => typeof s === 'string')
+                : undefined,
+              variants: Array.isArray(docData.variants)
+                ? (docData.variants as Array<{ color?: string; size?: string; inStock?: boolean }>)
+                : undefined,
+              isDemoData: docData.isDemoData === true,
+              shippingChargeInr:
+                typeof docData.shippingChargeInr === 'number'
+                  ? docData.shippingChargeInr
+                  : undefined,
+              freeDeliveryEligible: docData.freeDeliveryEligible === true,
+              shippingVerified: docData.shippingVerified === true,
+              estimatedDaysMin:
+                typeof docData.estimatedDaysMin === 'number' ? docData.estimatedDaysMin : undefined,
+              estimatedDaysMax:
+                typeof docData.estimatedDaysMax === 'number' ? docData.estimatedDaysMax : undefined,
+              fulfilmentPartnerLabel:
+                typeof docData.supplierRefLabel === 'string'
+                  ? docData.supplierRefLabel
+                  : undefined,
+              codEligibleByProduct: docData.codEligibleByProduct === true,
+              supplierSupportsCod: docData.supplierSupportsCod === true,
+            });
+          })
+        );
+
+        const pricing = computeServerOrderPricing({
+          items: rawItems,
+          catalogProducts,
+          shippingMethod,
+          clientExpectedTotalInr: body.clientExpectedTotalInr,
+          pincode: deliveryAddress.pincode,
+          shippingConfig,
+          pincodeRules,
+          codSettings,
+        });
+
+        const idempotencyKey = buildPaymentOrderIdempotencyKey({
+          customerUid,
+          explicitKey: body.idempotencyKey,
+          pricing,
+          deliveryPincode: deliveryAddress.pincode,
+        });
+
+        const existing = paymentLedger.findExistingByIdempotencyKey(idempotencyKey);
+        if (existing) {
+          res.json({
+            ok: true,
+            paymentId: existing.paymentId,
+            orderId: existing.orderId,
+            razorpayOrderId: existing.razorpayOrderId,
+            keyId: config.keyId,
+            amountPaise: existing.amountPaise,
+            amountInr: existing.amountInr,
+            currency: 'INR',
+            mode: existing.mode,
+            idempotentReplay: true,
+            pricing: {
+              currency: pricing.currency,
+              subtotalInr: pricing.subtotalInr,
+              mrpTotalInr: pricing.mrpTotalInr,
+              discountSavingsInr: pricing.discountSavingsInr,
+              shippingChargeInr: pricing.shippingChargeInr,
+              totalAmountInr: pricing.totalAmountInr,
+              totalAmountPaise: pricing.totalAmountPaise,
+              shippingMethodId: pricing.shippingMethodId,
+              shippingMethodName: pricing.shippingMethodName,
+              hasCjItems: pricing.hasCjItems,
+              ...(pricing.isMixedSupplierCart
+                ? { isMixedSupplierCart: true, mixedCartNotice: pricing.mixedCartNotice }
+                : {}),
+              ...(pricing.shipments ? { shipments: pricing.shipments } : {}),
+              codAllowedForOrder: pricing.codAllowedForOrder,
+              itemCount: pricing.items.reduce((sum, it) => sum + it.quantity, 0),
+              items: pricing.items.map(({ supplierId: _omit, ...rest }) => rest),
+            },
+            prefill: {
+              name: deliveryAddress.fullName,
+              email: deliveryAddress.email,
+              contact: deliveryAddress.phone,
+            },
+          });
+          return;
+        }
+
+        if (!paymentLedger.acquireIdempotencyLock(idempotencyKey)) {
+          res.status(409).json({
+            errorCode: 'DUPLICATE_REQUEST_IN_FLIGHT',
+            error: 'A payment order request for this cart is already being created. Please wait.',
+          });
+          return;
+        }
+        acquiredKey = idempotencyKey;
+
+        const orderId = generateInternalOrderId();
+        const paymentId = generateInternalPaymentId();
+        const gatewayClient = createRazorpayGatewayClient({ config });
+        const rzpOrder = await gatewayClient.createOrder({
+          amountPaise: pricing.totalAmountPaise,
+          currency: 'INR',
+          receipt: orderId,
+          notes: {
+            skartOrderId: orderId,
+            skartPaymentId: paymentId,
+            customerUid,
+            hasCjItems: pricing.hasCjItems ? 'true' : 'false',
+          },
+        });
+
+        paymentLedger.recordCreatedPaymentOrder({
+          paymentId,
+          orderId,
+          customerUid,
+          deliveryAddress,
+          razorpayOrderId: rzpOrder.id,
+          pricing,
+          mode: config.mode === 'live' ? 'live' : 'test',
+          idempotencyKey,
+        });
+
+        res.status(201).json({
+          ok: true,
+          paymentId,
+          orderId,
+          razorpayOrderId: rzpOrder.id,
+          keyId: config.keyId,
+          amountPaise: pricing.totalAmountPaise,
+          amountInr: pricing.totalAmountInr,
+          currency: 'INR',
+          mode: config.mode === 'live' ? 'live' : 'test',
+          idempotentReplay: false,
+          pricing: {
+            currency: pricing.currency,
+            subtotalInr: pricing.subtotalInr,
+            mrpTotalInr: pricing.mrpTotalInr,
+            discountSavingsInr: pricing.discountSavingsInr,
+            shippingChargeInr: pricing.shippingChargeInr,
+            totalAmountInr: pricing.totalAmountInr,
+            totalAmountPaise: pricing.totalAmountPaise,
+            shippingMethodId: pricing.shippingMethodId,
+            shippingMethodName: pricing.shippingMethodName,
+            hasCjItems: pricing.hasCjItems,
+            ...(pricing.isMixedSupplierCart
+              ? { isMixedSupplierCart: true, mixedCartNotice: pricing.mixedCartNotice }
+              : {}),
+            ...(pricing.shipments ? { shipments: pricing.shipments } : {}),
+            codAllowedForOrder: pricing.codAllowedForOrder,
+            itemCount: pricing.items.reduce((sum, it) => sum + it.quantity, 0),
+            items: pricing.items.map(({ supplierId: _omit, ...rest }) => rest),
+          },
+          prefill: {
+            name: deliveryAddress.fullName,
+            email: deliveryAddress.email,
+            contact: deliveryAddress.phone,
+          },
+        });
+      } catch (err) {
+        sendPaymentError(res, err);
+      } finally {
+        if (acquiredKey) paymentLedger.releaseIdempotencyLock(acquiredKey);
+      }
+    }
+  );
+
+  // Customer-only: HMAC SHA-256 verification of Razorpay checkout callback
+  app.post(
+    '/api/payments/verify',
+    verifyCustomerBearer,
+    (req: VerifiedCustomerRequest, res: Response) => {
+      try {
+        const customerUid = req.userUid!;
+        const rateLimit = verifyPaymentRateLimiter.check(`${customerUid}:${req.ip ?? 'unknown'}`);
+        if (!rateLimit.allowed) {
+          res.setHeader('Retry-After', String(rateLimit.retryAfterSec));
+          res.status(429).json({
+            errorCode: 'RATE_LIMITED',
+            error: `Too many verification requests. Try again in ${rateLimit.retryAfterSec}s.`,
+          });
+          return;
+        }
+
+        const config = resolveRazorpayConfig(process.env);
+        if (!config.configured) {
+          res.status(503).json({
+            errorCode: 'RAZORPAY_NOT_CONFIGURED',
+            error: config.reason,
+          });
+          return;
+        }
+
+        const body = (req.body ?? {}) as Partial<VerifyPaymentRequest>;
+        const result = paymentLedger.verifyAndFinalizePayment({
+          paymentId: String(body.paymentId ?? '').trim(),
+          orderId: String(body.orderId ?? '').trim(),
+          customerUid,
+          razorpayOrderId: String(body.razorpayOrderId ?? '').trim(),
+          razorpayPaymentId: String(body.razorpayPaymentId ?? '').trim(),
+          razorpaySignature: String(body.razorpaySignature ?? '').trim(),
+          keySecret: config.keySecret,
+          clientReportedFailure: body.clientReportedFailure,
+        });
+
+        res.status(result.verified ? 200 : 400).json({
+          ok: result.verified,
+          ...result,
+        });
+      } catch (err) {
+        sendPaymentError(res, err);
+      }
+    }
+  );
+
+  // Customer-only: list own payment transactions
+  app.get('/api/payments/mine', verifyCustomerBearer, (req: VerifiedCustomerRequest, res: Response) => {
+    const payments = paymentLedger.listPaymentsForCustomer(req.userUid!);
+    res.json({ ok: true, payments });
+  });
+
+  // Admin-only: list all transactions, refunds, and summary metrics
+  app.get('/api/payments/admin/list', verifyAdminBearer, (_req: Request, res: Response) => {
+    const config = resolveRazorpayConfig(process.env);
+    res.json(paymentLedger.getAdminList(config));
+  });
+
+  // Admin-only: initiate refund (live refunds disabled unless ENABLE_LIVE_REFUNDS=true)
+  app.post(
+    '/api/payments/refund',
+    verifyAdminBearer,
+    async (req: VerifiedAdminRequest, res: Response) => {
+      try {
+        const adminUid = req.adminUid!;
+        const rateLimit = refundRateLimiter.check(adminUid);
+        if (!rateLimit.allowed) {
+          res.setHeader('Retry-After', String(rateLimit.retryAfterSec));
+          res.status(429).json({
+            errorCode: 'RATE_LIMITED',
+            error: `Too many refund requests. Try again in ${rateLimit.retryAfterSec}s.`,
+          });
+          return;
+        }
+
+        const config = resolveRazorpayConfig(process.env);
+        if (!config.configured) {
+          res.status(503).json({
+            errorCode: 'RAZORPAY_NOT_CONFIGURED',
+            error: config.reason,
+          });
+          return;
+        }
+
+        const body = (req.body ?? {}) as Partial<RefundPaymentRequest>;
+        const prepared = paymentLedger.prepareRefund({
+          paymentId: String(body.paymentId ?? '').trim(),
+          amountInr: body.amountInr,
+          reason: String(body.reason ?? ''),
+          initiatedByUid: adminUid,
+          idempotencyKey: body.idempotencyKey,
+          config,
+        });
+
+        if (prepared.idempotentReplay && prepared.existingRefund) {
+          res.json({
+            ok: true,
+            refund: prepared.existingRefund,
+            payment: prepared.payment,
+            idempotentReplay: true,
+            message: 'Duplicate refund request ignored; returning existing refund record.',
+          });
+          return;
+        }
+
+        const gatewayClient = createRazorpayGatewayClient({ config });
+        const rzpRefund = await gatewayClient.createRefund({
+          razorpayPaymentId: prepared.payment.razorpayPaymentId!,
+          amountPaise: prepared.amountPaise,
+          notes: {
+            skartPaymentId: prepared.payment.paymentId,
+            skartOrderId: prepared.payment.orderId,
+            reason: prepared.reason.slice(0, 120),
+            initiatedByUid: adminUid,
+          },
+        });
+
+        const recorded = paymentLedger.recordInitiatedRefund({
+          paymentId: prepared.payment.paymentId,
+          razorpayRefundId: rzpRefund.id,
+          amountPaise: prepared.amountPaise,
+          reason: prepared.reason,
+          initiatedByUid: adminUid,
+          idempotencyKey: prepared.idempotencyKey,
+          status: rzpRefund.status === 'processed' ? 'processed' : 'initiated',
+        });
+
+        res.status(201).json({
+          ok: true,
+          refund: recorded.refund,
+          payment: recorded.payment,
+          idempotentReplay: false,
+          message:
+            recorded.refund.status === 'processed'
+              ? 'Refund processed successfully.'
+              : 'Refund initiated with Razorpay. Final status will update via webhook.',
+        });
+      } catch (err) {
+        sendPaymentError(res, err);
+      }
+    }
+  );
+
+  // Customer/Admin: view single payment status (strict ownership check)
+  app.get(
+    '/api/payments/:paymentId/status',
+    verifyCustomerBearer,
+    (req: VerifiedCustomerRequest, res: Response) => {
+      try {
+        const paymentId = String(req.params.paymentId ?? '').trim();
+        const data = paymentLedger.getPaymentForViewer({
+          paymentId,
+          viewerUid: req.userUid!,
+          isAdmin: req.isAdmin === true,
+        });
+        res.json({ ok: true, ...data });
+      } catch (err) {
+        sendPaymentError(res, err);
+      }
+    }
+  );
 
   // Admin-only CJ authentication & live product API diagnostics (never exposes secrets or tokens)
   app.get('/api/cj/status', verifyAdminBearer, (_req: Request, res: Response) => {

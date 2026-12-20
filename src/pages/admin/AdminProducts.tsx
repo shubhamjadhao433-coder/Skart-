@@ -11,6 +11,7 @@ import {
   ImagePlus,
   Pencil,
   Plus,
+  RefreshCw,
   Rocket,
   Search,
   Trash2,
@@ -20,6 +21,7 @@ import {
 import {
   bulkPublishAdminProducts,
   deleteAdminProduct,
+  retryProductSourceImages,
   saveAdminProduct,
   toggleAdminProductActive,
   updateProductPublicationStatus,
@@ -37,10 +39,16 @@ import {
   evaluateProductPublishReadiness,
   type ProductPublicationStatus,
 } from '../../services/suppliers/cjProductImport';
+import {
+  summarizeVariantActivation,
+  validateVariantForActivation,
+} from '../../services/suppliers/variantActivation';
+import type { CjLiveDiagnosticsSnapshot } from '../../services/suppliers/cjDiagnostics';
 import type {
   AdminCategoryRecord,
   AdminProductImage,
   AdminProductRecord,
+  AdminProductSupplierMapping,
   AdminProductVariantRecord,
   AdminSupplierProductRecord,
   AdminSupplierRecord,
@@ -68,14 +76,30 @@ import {
   subscribeAdminPricingRules,
   type AdminPricingRulesState,
 } from '../../utils/pricingRules';
+import {
+  classifySupplierVerification,
+  resolveProductCodEligibility,
+} from '../../services/suppliers/supplierEligibility';
+import {
+  REAL_CJ_SUPPLIER_ID,
+  REAL_CJ_SUPPLIER_NAME,
+  buildSelectableSuppliers,
+  deriveHonestCjIntegrationStatus,
+  hasLockedSupplierSyncIdentity,
+  isRealCjImportedProduct,
+  validateSupplierAssignmentChange,
+} from '../../services/suppliers/supplierAssignment';
 import { AdminConfirmDialog } from './AdminConfirmDialog';
 
 interface AdminProductsProps {
   products: AdminProductRecord[];
   productVariants: AdminProductVariantRecord[];
   supplierProducts: AdminSupplierProductRecord[];
+  productSupplierMappings?: AdminProductSupplierMapping[];
   categories: AdminCategoryRecord[];
   suppliers: AdminSupplierRecord[];
+  cjDiagnostics?: CjLiveDiagnosticsSnapshot | null;
+  pricingRulesExists?: boolean;
   onChanged: () => Promise<void>;
   onNotify: (msg: string, tone?: 'success' | 'error' | 'info') => void;
 }
@@ -130,8 +154,11 @@ export function AdminProducts({
   products,
   productVariants,
   supplierProducts,
+  productSupplierMappings = [],
   categories,
   suppliers,
+  cjDiagnostics = null,
+  pricingRulesExists,
   onChanged,
   onNotify,
 }: AdminProductsProps) {
@@ -140,6 +167,8 @@ export function AdminProducts({
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'hidden'>('all');
   const [pubFilter, setPubFilter] = useState<'all' | ProductPublicationStatus>('all');
   const [variantBusyId, setVariantBusyId] = useState<string | null>(null);
+  const [variantPendingOverrides, setVariantPendingOverrides] = useState<Record<string, boolean>>({});
+  const [retryingImageUrl, setRetryingImageUrl] = useState<string | null>(null);
   const [pubBusyId, setPubBusyId] = useState<string | null>(null);
 
   // Bulk Product Publishing state
@@ -164,7 +193,7 @@ export function AdminProducts({
   const [form, setForm] = useState<ProductFormState>(() =>
     createEmptyForm(
       categories[0]?.categoryId ?? DEFAULT_CATEGORIES_SEED[0].categoryId,
-      suppliers[0]?.supplierId ?? ''
+      ''
     )
   );
   const [formError, setFormError] = useState('');
@@ -223,6 +252,25 @@ export function AdminProducts({
     }
     return map;
   }, [supplierProducts]);
+
+  const mappingsByProductId = useMemo(() => {
+    const map = new Map<string, AdminProductSupplierMapping[]>();
+    for (const m of productSupplierMappings) {
+      if (!m.skartProductId) continue;
+      const list = map.get(m.skartProductId) ?? [];
+      list.push(m);
+      map.set(m.skartProductId, list);
+    }
+    return map;
+  }, [productSupplierMappings]);
+
+  const supplierById = useMemo(() => {
+    const map = new Map<string, AdminSupplierRecord>();
+    for (const s of suppliers) {
+      map.set(s.supplierId, s);
+    }
+    return map;
+  }, [suppliers]);
 
   const effectiveBulkCategoryId =
     catFilter !== 'all'
@@ -303,15 +351,114 @@ export function AdminProducts({
     [editingId, products]
   );
 
-  const editingVariants = useMemo(
+  const editingVariantsRaw = useMemo(
     () => (editingId ? variantsByProductId.get(editingId) ?? [] : []),
     [editingId, variantsByProductId]
+  );
+
+  const editingVariants = useMemo(
+    () =>
+      editingVariantsRaw.map((v) =>
+        Object.prototype.hasOwnProperty.call(variantPendingOverrides, v.variantId)
+          ? { ...v, isActive: variantPendingOverrides[v.variantId] }
+          : v
+      ),
+    [editingVariantsRaw, variantPendingOverrides]
+  );
+
+  const editingVariantSummary = useMemo(
+    () => summarizeVariantActivation(editingVariants),
+    [editingVariants]
   );
 
   const editingSupplierProduct = useMemo(
     () => (editingId ? supplierProductBySkartId.get(editingId) ?? null : null),
     [editingId, supplierProductBySkartId]
   );
+
+  const editingPublicationEval = useMemo(() => {
+    if (!editingProduct) return null;
+    const draftSellingPrice = Number(form.sellingPrice);
+    const draftCompareAtPrice = Number(form.compareAtPrice || form.sellingPrice);
+    const draftStock = Number(form.stockQuantity);
+    const draftProduct: AdminProductRecord = {
+      ...editingProduct,
+      name: form.name,
+      categoryId: form.categoryId,
+      sellingPrice: Number.isFinite(draftSellingPrice) ? draftSellingPrice : editingProduct.sellingPrice,
+      compareAtPrice: Number.isFinite(draftCompareAtPrice) ? draftCompareAtPrice : editingProduct.compareAtPrice,
+      stockQuantity: Number.isFinite(draftStock) ? draftStock : editingProduct.stockQuantity,
+      images: form.images,
+    };
+    return evaluateProductForBulkPublish(draftProduct, editingVariants, {
+      validCategoryIds,
+      supplierProduct: editingSupplierProduct,
+      supplierLookupProvided: supplierProductBySkartId.size > 0,
+    });
+  }, [
+    editingProduct,
+    editingVariants,
+    editingSupplierProduct,
+    form.name,
+    form.categoryId,
+    form.sellingPrice,
+    form.compareAtPrice,
+    form.stockQuantity,
+    form.images,
+    validCategoryIds,
+    supplierProductBySkartId,
+  ]);
+
+  const editingMappings = useMemo(
+    () => (editingId ? mappingsByProductId.get(editingId) ?? [] : []),
+    [editingId, mappingsByProductId]
+  );
+
+  const editingSyncContext = useMemo(
+    () => ({
+      existingProduct: editingProduct,
+      linkedVariants: editingVariants,
+      linkedSupplierProduct: editingSupplierProduct,
+      linkedMappings: editingMappings,
+    }),
+    [editingProduct, editingVariants, editingSupplierProduct, editingMappings]
+  );
+
+  const editingSyncLock = useMemo(
+    () => hasLockedSupplierSyncIdentity(editingSyncContext),
+    [editingSyncContext]
+  );
+
+  const editingIsRealCj = useMemo(
+    () => isRealCjImportedProduct(editingSyncContext),
+    [editingSyncContext]
+  );
+
+  const selectableSuppliers = useMemo(
+    () =>
+      buildSelectableSuppliers({
+        firestoreSuppliers: suppliers,
+        context: editingProduct ? editingSyncContext : undefined,
+        cjDiagnostics,
+      }),
+    [suppliers, editingProduct, editingSyncContext, cjDiagnostics]
+  );
+
+  const selectedFormSupplierOption = useMemo(
+    () => selectableSuppliers.find((o) => o.supplierId === form.supplierId) ?? null,
+    [selectableSuppliers, form.supplierId]
+  );
+
+  const formSupplierCodCheck = useMemo(() => {
+    const supRecord = form.supplierId ? supplierById.get(form.supplierId) ?? null : null;
+    return validateSupplierAssignmentChange({
+      context: editingProduct ? editingSyncContext : {},
+      nextSupplierId: form.supplierId,
+      nextSupplier: supRecord,
+      requestedCodEligible: form.codEligibleByProduct,
+      cjDiagnostics,
+    });
+  }, [form.supplierId, form.codEligibleByProduct, supplierById, editingProduct, editingSyncContext, cjDiagnostics]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -496,7 +643,7 @@ export function AdminProducts({
     setForm(
       createEmptyForm(
         categoryOptions[0]?.categoryId ?? 'electronics',
-        suppliers[0]?.supplierId ?? ''
+        ''
       )
     );
     setFormError('');
@@ -529,6 +676,8 @@ export function AdminProducts({
     });
     setFormError('');
     setNewImageUrl('');
+    setVariantPendingOverrides({});
+    setRetryingImageUrl(null);
     setModalOpen(true);
   };
 
@@ -646,9 +795,43 @@ export function AdminProducts({
       .map((s) => s.trim())
       .filter(Boolean);
 
-    const selectedSupplier = suppliers.find((s) => s.supplierId === form.supplierId);
+    const selectedSupplier = suppliers.find((s) => s.supplierId === form.supplierId) ?? null;
     const effectiveIsActive =
       form.publicationStatus === 'PUBLISHED' ? form.isActive : false;
+
+    const assignmentCheck = validateSupplierAssignmentChange({
+      context: editingProduct ? editingSyncContext : {},
+      nextSupplierId: form.supplierId,
+      nextSupplier: selectedSupplier,
+      requestedCodEligible: form.codEligibleByProduct,
+      cjDiagnostics,
+    });
+    if (!assignmentCheck.allowed) {
+      setFormError(
+        assignmentCheck.reason ?? 'Supplier reassignment is blocked to protect inventory sync.'
+      );
+      return;
+    }
+
+    const effectiveSupplierRefLabel = (() => {
+      if (selectedSupplier) return selectedSupplier.supplierName;
+      if (form.supplierId.trim().toLowerCase() === REAL_CJ_SUPPLIER_ID) {
+        return REAL_CJ_SUPPLIER_NAME;
+      }
+      return form.supplierRefLabel || 'Unassigned / Manual';
+    })();
+
+    const effectiveFulfilmentLabel = (() => {
+      if (editingProduct?.fulfilmentTypeLabel) return editingProduct.fulfilmentTypeLabel;
+      if (form.supplierId.trim().toLowerCase() === REAL_CJ_SUPPLIER_ID) {
+        return 'Cross-Border Supplier (Unverified)';
+      }
+      return 'Managed Fulfilment';
+    })();
+
+    const safeCodEligible = assignmentCheck.effectiveCodAllowed
+      ? form.codEligibleByProduct
+      : false;
 
     setSaving(true);
     try {
@@ -673,18 +856,22 @@ export function AdminProducts({
           collections: editingProduct?.collections ?? [],
           inStock: stock > 0,
           stockQuantity: Math.round(stock),
-          codEligibleByProduct: form.codEligibleByProduct,
-          supplierSupportsCod: selectedSupplier ? selectedSupplier.supportsCod : form.supplierSupportsCod,
-          supplierId: form.supplierId,
-          supplierRefLabel: selectedSupplier ? selectedSupplier.supplierName : form.supplierRefLabel,
-          fulfilmentTypeLabel: editingProduct?.fulfilmentTypeLabel ?? 'Managed Fulfilment',
+          codEligibleByProduct: safeCodEligible,
+          supplierSupportsCod: assignmentCheck.effectiveCodAllowed,
+          supplierId: form.supplierId.trim(),
+          supplierProductId: editingProduct?.supplierProductId,
+          supplierSKU: editingProduct?.supplierSKU,
+          importStatus: editingProduct?.importStatus,
+          sourceImageAttribution: editingProduct?.sourceImageAttribution,
+          supplierRefLabel: effectiveSupplierRefLabel,
+          fulfilmentTypeLabel: effectiveFulfilmentLabel,
           supportedShippingMethodIds: editingProduct?.supportedShippingMethodIds ?? ['ship-standard-ground'],
           returnWindowDays: editingProduct?.returnWindowDays ?? 7,
           estimatedDaysMin: editingProduct?.estimatedDaysMin ?? 3,
           estimatedDaysMax: editingProduct?.estimatedDaysMax ?? 6,
-          shippingChargeInr: editingProduct?.shippingChargeInr ?? (sell >= 999 ? 0 : 79),
-          freeDeliveryEligible: editingProduct?.freeDeliveryEligible ?? (sell >= 999),
-          isDemoData: false,
+          shippingChargeInr: editingProduct?.shippingChargeInr ?? 0,
+          freeDeliveryEligible: editingProduct?.freeDeliveryEligible ?? false,
+          isDemoData: editingProduct ? editingProduct.isDemoData === true : false,
           isActive: effectiveIsActive,
           publicationStatus: form.publicationStatus,
           rating: editingProduct?.rating ?? 0,
@@ -745,18 +932,98 @@ export function AdminProducts({
   };
 
   const handleToggleVariantActive = async (variant: AdminProductVariantRecord) => {
+    const currentIsActive = Object.prototype.hasOwnProperty.call(
+      variantPendingOverrides,
+      variant.variantId
+    )
+      ? variantPendingOverrides[variant.variantId]
+      : variant.isActive;
+    const nextIsActive = !currentIsActive;
+
+    if (nextIsActive) {
+      const check = validateVariantForActivation(variant);
+      if (!check.valid) {
+        const msg = `Cannot activate variant ${variant.supplierSKU || variant.variantId}: ${check.blockers.join(' ')}`;
+        setFormError(msg);
+        onNotify(msg, 'error');
+        return;
+      }
+    }
+
+    setFormError('');
     setVariantBusyId(variant.variantId);
+    setVariantPendingOverrides((prev) => ({ ...prev, [variant.variantId]: nextIsActive }));
     try {
-      await updateProductVariantAdmin(variant.variantId, { isActive: !variant.isActive });
+      await updateProductVariantAdmin(
+        variant.variantId,
+        { isActive: nextIsActive },
+        variant
+      );
       await onChanged();
       onNotify(
-        `Variant ${variant.supplierSKU} ${!variant.isActive ? 'activated' : 'deactivated'}`,
-        'info'
+        nextIsActive
+          ? `Variant ${variant.supplierSKU} activated — inventory & India shipping remain unverified until synced.`
+          : `Variant ${variant.supplierSKU} deactivated.`,
+        nextIsActive ? 'success' : 'info'
       );
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Could not update variant.', 'error');
+      setFormError(err instanceof Error ? err.message : 'Could not update variant.');
     } finally {
+      setVariantPendingOverrides((prev) => {
+        if (!Object.prototype.hasOwnProperty.call(prev, variant.variantId)) return prev;
+        const copy = { ...prev };
+        delete copy[variant.variantId];
+        return copy;
+      });
       setVariantBusyId(null);
+    }
+  };
+
+  const handleRetrySourceImages = async (targetUrls?: string[]) => {
+    if (!editingProduct) return;
+    const attribution = editingProduct.sourceImageAttribution ?? [];
+    if (attribution.length === 0) return;
+
+    const busyKey = targetUrls && targetUrls.length === 1 ? targetUrls[0] : '__all__';
+    setRetryingImageUrl(busyKey);
+    setFormError('');
+    try {
+      const cjProductId =
+        editingSupplierProduct?.externalProductId ||
+        editingProduct.supplierProductId ||
+        editingProduct.productId;
+      const result = await retryProductSourceImages({
+        productId: editingProduct.productId,
+        cjProductId,
+        currentImages: form.images,
+        currentAttribution: attribution,
+        targetUrls,
+      });
+      setForm((prev) => ({ ...prev, images: result.images }));
+      await onChanged();
+      if (result.uploadedCount > 0 && result.failedCount === 0) {
+        onNotify(
+          `Uploaded ${result.uploadedCount} source image(s) to Firebase Storage.`,
+          'success'
+        );
+      } else if (result.uploadedCount > 0 && result.failedCount > 0) {
+        onNotify(
+          `Uploaded ${result.uploadedCount} image(s); ${result.failedCount} still failed — see error details below.`,
+          'info'
+        );
+      } else {
+        onNotify(
+          `Image retry failed (${result.failedCount || targetUrls?.length || 1} failed). Check exact error details in Source Image Attribution.`,
+          'error'
+        );
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to retry source image upload.';
+      setFormError(msg);
+      onNotify(msg, 'error');
+    } finally {
+      setRetryingImageUrl(null);
     }
   };
 
@@ -1245,12 +1512,55 @@ export function AdminProducts({
                               {p.brand} · {p.images.length} image(s)
                               {linkedVariants.length > 0 ? ` · ${linkedVariants.length} variant(s)` : ''}
                             </p>
-                            {(p.supplierProductId || sp?.externalProductId) && (
-                              <p className="truncate text-[11px] text-[#7C3AED]">
-                                Supplier Ref: {p.supplierProductId || sp?.externalProductId}
-                                {p.importStatus ? ` · ${p.importStatus}` : ''}
-                              </p>
-                            )}
+                            {(() => {
+                              const supRec = p.supplierId ? supplierById.get(p.supplierId) : undefined;
+                              const isRealCjRow = p.supplierId.trim().toLowerCase() === REAL_CJ_SUPPLIER_ID;
+                              const effIntegration =
+                                isRealCjRow && cjDiagnostics
+                                  ? deriveHonestCjIntegrationStatus(cjDiagnostics)
+                                  : supRec?.integrationStatus;
+                              const supCls = p.supplierId
+                                ? classifySupplierVerification({
+                                    supplierId: p.supplierId,
+                                    adapterKey: supRec?.adapterKey ?? (isRealCjRow ? 'cjdropshipping' : undefined),
+                                    integrationStatus: effIntegration,
+                                    supportsCod: supRec?.supportsCod ?? p.supplierSupportsCod,
+                                  })
+                                : null;
+                              const extId = p.supplierProductId || sp?.externalProductId;
+                              const extSku = p.supplierSKU || sp?.externalSKU || sp?.supplierSKU;
+                              return (
+                                <div className="mt-0.5 space-y-0.5">
+                                  {supCls ? (
+                                    <p
+                                      className={`truncate text-[11px] font-semibold ${
+                                        supCls.isDemo
+                                          ? 'text-red-700'
+                                          : supCls.isVerified
+                                            ? 'text-emerald-700'
+                                            : supCls.isCj
+                                              ? 'text-[#7C3AED]'
+                                              : 'text-amber-700'
+                                      }`}
+                                    >
+                                      {supRec?.supplierName || (isRealCjRow ? 'CJdropshipping' : p.supplierId)} · {supCls.badgeLabel}
+                                    </p>
+                                  ) : (
+                                    <p className="truncate text-[11px] text-gray-500">
+                                      Unassigned / Manual (Unverified)
+                                    </p>
+                                  )}
+                                  {(extId || extSku) && (
+                                    <p className="truncate font-mono text-[10px] text-gray-500">
+                                      {extId ? `Ext ID: ${extId}` : ''}
+                                      {extId && extSku ? ' · ' : ''}
+                                      {extSku ? `SKU: ${extSku}` : ''}
+                                      {p.importStatus ? ` · ${p.importStatus}` : ''}
+                                    </p>
+                                  )}
+                                </div>
+                              );
+                            })()}
                           </div>
                         </div>
                       </td>
@@ -1287,8 +1597,11 @@ export function AdminProducts({
                           }
                           return (
                             <p className="mt-0.5 text-[11px] text-gray-500">
-                              {sp.wholesaleCurrency === 'USD' ? `${formatUsd(sp.supplierCost)} → ` : ''}
-                              Cost {formatInrWithDecimals(rowBd.convertedSupplierCostInr)} · Landed{' '}
+                              {sp.wholesaleCurrency === 'USD'
+                                ? `${formatUsd(sp.supplierCost)} → ${formatInrWithDecimals(rowBd.convertedSupplierCostInr)}`
+                                : `Cost ${formatInrWithDecimals(rowBd.convertedSupplierCostInr)}`}
+                              {' · '}Ship {formatInrWithDecimals(rowBd.shippingCostInr)} + Other{' '}
+                              {formatInrWithDecimals(rowBd.otherCostsInr)} · Landed{' '}
                               {formatInrWithDecimals(rowBd.totalLandedCostInr)}
                               {rowBd.estimatedGrossProfitInr !== null && (
                                 <span
@@ -1310,13 +1623,41 @@ export function AdminProducts({
                         {p.stockQuantity}
                       </td>
                       <td className="px-4 py-3 text-xs">
-                        <span
-                          className={
-                            p.codEligibleByProduct ? 'font-semibold text-emerald-700' : 'text-gray-500'
-                          }
-                        >
-                          {p.codEligibleByProduct ? 'Allowed' : 'Prepaid only'}
-                        </span>
+                        {(() => {
+                          const supRec = p.supplierId ? supplierById.get(p.supplierId) : undefined;
+                          const isRealCjRow = p.supplierId.trim().toLowerCase() === REAL_CJ_SUPPLIER_ID;
+                          const effIntegration =
+                            isRealCjRow && cjDiagnostics
+                              ? deriveHonestCjIntegrationStatus(cjDiagnostics)
+                              : supRec?.integrationStatus;
+                          const codRes = resolveProductCodEligibility({
+                            supplierId: p.supplierId,
+                            adapterKey: supRec?.adapterKey ?? (isRealCjRow ? 'cjdropshipping' : undefined),
+                            supplierIntegrationStatus: effIntegration,
+                            supplierSupportsCod: supRec?.supportsCod ?? p.supplierSupportsCod,
+                            codEligibleByProduct: p.codEligibleByProduct,
+                          });
+                          return (
+                            <span
+                              title={codRes.codExplanation}
+                              className={
+                                codRes.supportsCod
+                                  ? 'font-semibold text-emerald-700'
+                                  : codRes.tier === 'demo_reference'
+                                    ? 'font-medium text-red-700'
+                                    : 'text-gray-500'
+                              }
+                            >
+                              {codRes.supportsCod
+                                ? 'Allowed'
+                                : codRes.tier === 'cjdropshipping'
+                                  ? 'Prepaid (CJ)'
+                                  : codRes.tier === 'demo_reference'
+                                    ? 'Blocked (Demo)'
+                                    : 'Prepaid (Unverified)'}
+                            </span>
+                          );
+                        })()}
                       </td>
                       <td className="px-4 py-3 text-xs">
                         <div className="space-y-0.5">
@@ -1418,7 +1759,7 @@ export function AdminProducts({
           aria-modal="true"
           className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-black/50 p-4 py-8"
         >
-          <div className="w-full max-w-3xl rounded-2xl border border-gray-200 bg-white shadow-2xl">
+          <div className="w-full max-w-5xl rounded-2xl border border-gray-200 bg-white shadow-2xl">
             <div className="flex items-center justify-between border-b border-gray-200 px-6 py-4">
               <h2 className="font-heading text-lg font-bold text-[#111827]">
                 {editingId ? 'Edit Product' : 'Add New Product'}
@@ -1473,19 +1814,136 @@ export function AdminProducts({
                   </select>
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold text-[#111827]">Assigned Supplier</label>
+                  <label className="block text-xs font-semibold text-[#111827]">
+                    Assigned Supplier
+                  </label>
                   <select
                     value={form.supplierId}
-                    onChange={(e) => setForm({ ...form, supplierId: e.target.value })}
-                    className="mt-1 w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm"
+                    disabled={editingSyncLock.locked}
+                    onChange={(e) => {
+                      const nextId = e.target.value;
+                      const supRec = nextId ? supplierById.get(nextId) ?? null : null;
+                      const nextCheck = validateSupplierAssignmentChange({
+                        context: editingProduct ? editingSyncContext : {},
+                        nextSupplierId: nextId,
+                        nextSupplier: supRec,
+                        requestedCodEligible: form.codEligibleByProduct,
+                        cjDiagnostics,
+                      });
+                      setForm({
+                        ...form,
+                        supplierId: nextId,
+                        supplierSupportsCod: nextCheck.effectiveCodAllowed,
+                        codEligibleByProduct: nextCheck.effectiveCodAllowed
+                          ? form.codEligibleByProduct
+                          : false,
+                      });
+                    }}
+                    className="mt-1 w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm disabled:cursor-not-allowed disabled:bg-gray-100 disabled:text-gray-600"
                   >
-                    <option value="">Unassigned / Manual</option>
-                    {suppliers.map((s) => (
-                      <option key={s.supplierId} value={s.supplierId}>
-                        {s.supplierName}
-                      </option>
-                    ))}
+                    <option value="">Unassigned / Manual (Unverified · Prepaid Only)</option>
+                    {(() => {
+                      const cjOpts = selectableSuppliers.filter((o) => o.group === 'cj_integration');
+                      const verifiedOpts = selectableSuppliers.filter((o) => o.group === 'verified_real');
+                      const unverifiedOpts = selectableSuppliers.filter((o) => o.group === 'unverified_domestic');
+                      const demoOpts = selectableSuppliers.filter((o) => o.group === 'demo_reference');
+                      return (
+                        <>
+                          {cjOpts.length > 0 && (
+                            <optgroup label="Real CJdropshipping Integration">
+                              {cjOpts.map((o) => (
+                                <option
+                                  key={o.supplierId}
+                                  value={o.supplierId}
+                                  disabled={o.disabledForProduct}
+                                >
+                                  {o.optionLabel}
+                                </option>
+                              ))}
+                            </optgroup>
+                          )}
+                          {verifiedOpts.length > 0 && (
+                            <optgroup label="Verified Suppliers">
+                              {verifiedOpts.map((o) => (
+                                <option
+                                  key={o.supplierId}
+                                  value={o.supplierId}
+                                  disabled={o.disabledForProduct}
+                                >
+                                  {o.optionLabel}
+                                </option>
+                              ))}
+                            </optgroup>
+                          )}
+                          {unverifiedOpts.length > 0 && (
+                            <optgroup label="Unverified Domestic Suppliers">
+                              {unverifiedOpts.map((o) => (
+                                <option
+                                  key={o.supplierId}
+                                  value={o.supplierId}
+                                  disabled={o.disabledForProduct}
+                                >
+                                  {o.optionLabel}
+                                </option>
+                              ))}
+                            </optgroup>
+                          )}
+                          {demoOpts.length > 0 && (
+                            <optgroup
+                              label={
+                                editingIsRealCj
+                                  ? 'Demo Reference (Blocked for CJ Products)'
+                                  : 'Demo Reference Suppliers (Not Live)'
+                              }
+                            >
+                              {demoOpts.map((o) => (
+                                <option
+                                  key={o.supplierId}
+                                  value={o.supplierId}
+                                  disabled={o.disabledForProduct}
+                                >
+                                  {o.optionLabel}
+                                </option>
+                              ))}
+                            </optgroup>
+                          )}
+                        </>
+                      );
+                    })()}
                   </select>
+                  <div className="mt-1.5 space-y-1 text-[11px]">
+                    {selectedFormSupplierOption && (
+                      <p
+                        className={`font-semibold ${
+                          selectedFormSupplierOption.classification.isDemo
+                            ? 'text-red-700'
+                            : selectedFormSupplierOption.classification.isVerified
+                              ? 'text-emerald-700'
+                              : selectedFormSupplierOption.classification.isCj
+                                ? 'text-[#7C3AED]'
+                                : 'text-amber-700'
+                        }`}
+                      >
+                        Status: {selectedFormSupplierOption.classification.badgeLabel}
+                        {!selectedFormSupplierOption.isPersistedInFirestore && (
+                          <span className="font-normal text-gray-600">
+                            {' '}
+                            (not registered in /suppliers yet — register under Admin → Suppliers)
+                          </span>
+                        )}
+                      </p>
+                    )}
+                    {editingSyncLock.locked && (
+                      <p className="rounded-md bg-purple-50 px-2.5 py-1.5 text-[#5B21B6]">
+                        {editingSyncLock.summary}
+                      </p>
+                    )}
+                    {!editingSyncLock.locked && editingIsRealCj && (
+                      <p className="text-red-700">
+                        Demo reference suppliers are disabled for real CJdropshipping products.
+                      </p>
+                    )}
+                  </div>
                 </div>
                 <div>
                   <label className="block text-xs font-semibold text-[#111827]">
@@ -1740,8 +2198,17 @@ export function AdminProducts({
                             <p className="mt-0.5 text-[11px] text-gray-600">
                               Never exposed on the customer storefront. FX Rate:{' '}
                               <span className="font-semibold text-[#111827]">
-                                {fxRateValid ? `₹${pricingRules.usdToInrRate}/USD` : 'Not configured (Auto-pricing blocked)'}
+                                {fxRateValid
+                                  ? `₹${pricingRules.usdToInrRate}/USD`
+                                  : pricingRulesExists === false
+                                    ? 'Not saved in /settings/pricing_rules (Auto-pricing blocked)'
+                                    : 'Not configured (Auto-pricing blocked)'}
                               </span>
+                              {fxRateValid && pricingRules.exchangeRateUpdatedAtIso && (
+                                <span className="ml-1 text-gray-500">
+                                  · updated {new Date(pricingRules.exchangeRateUpdatedAtIso).toLocaleString('en-IN')}
+                                </span>
+                              )}
                             </p>
                           </div>
                           {ruleCalc.valid && !isManualLocked && ruleCalc.sellingPrice > 0 && (
@@ -1840,30 +2307,106 @@ export function AdminProducts({
               {/* Admin-Only Linked Supplier Variants */}
               {editingVariants.length > 0 && (
                 <div className="rounded-xl border border-gray-200 p-4">
-                  <div className="flex items-center justify-between">
-                    <p className="text-xs font-semibold text-[#111827]">
-                      Imported Supplier Variants ({editingVariants.length}) — Admin Only (USD → INR)
-                    </p>
-                    <p className="text-[11px] text-gray-500">
-                      {editingVariants.filter((v) => v.isActive).length} active
-                    </p>
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div>
+                      <p className="text-xs font-semibold text-[#111827]">
+                        Imported Supplier Variants ({editingVariantSummary.total}) — Admin Only (USD → INR)
+                      </p>
+                      <p className="mt-0.5 text-[11px] text-gray-500">
+                        Activating a variant marks it selectable for review; inventory and India shipping verification remain unchanged.
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-semibold">
+                      <span className="rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-emerald-700">
+                        {editingVariantSummary.activeCount} active
+                      </span>
+                      <span className="rounded-md border border-gray-200 bg-gray-50 px-2 py-0.5 text-gray-600">
+                        {editingVariantSummary.inactiveCount} inactive
+                      </span>
+                      {editingVariantSummary.invalidCount > 0 && (
+                        <span className="rounded-md border border-red-200 bg-red-50 px-2 py-0.5 text-red-700">
+                          {editingVariantSummary.invalidCount} invalid
+                        </span>
+                      )}
+                    </div>
                   </div>
+
+                  {/* FX rate status banner so "—" in Converted (INR) is never unexplained */}
+                  {!fxRateValid ? (
+                    <div className="mt-3 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-900">
+                      <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600" aria-hidden="true" />
+                      <div>
+                        <p className="font-semibold">
+                          Converted INR cost shows &ldquo;—&rdquo; because USD → INR exchange rate is not configured.
+                        </p>
+                        <p className="mt-0.5 text-amber-800">
+                          {pricingRulesExists === false
+                            ? 'Centralized pricing rules (/settings/pricing_rules) have not been saved in Firestore yet.'
+                            : 'The saved USD → INR exchange rate in /settings/pricing_rules is missing or invalid (₹0).'}
+                          {' '}Open <span className="font-semibold">Admin → Pricing &amp; Margins</span> to save a live USD → INR rate. Automatic pricing remains blocked until configured.
+                        </p>
+                      </div>
+                    </div>
+                  ) : (
+                    <p className="mt-2 text-[11px] text-gray-500">
+                      Using configured FX rate:{' '}
+                      <span className="font-semibold text-[#111827]">₹{pricingRules.usdToInrRate}/USD</span>
+                      {pricingRules.exchangeRateUpdatedAtIso
+                        ? ` · updated ${new Date(pricingRules.exchangeRateUpdatedAtIso).toLocaleString('en-IN')}`
+                        : ''}
+                    </p>
+                  )}
+
+                  {/* Live publication eligibility status refreshed on every variant toggle */}
+                  {editingPublicationEval && (
+                    <div
+                      className={`mt-3 rounded-lg border px-3 py-2 text-[11px] ${
+                        editingPublicationEval.blockers.length === 0
+                          ? 'border-emerald-200 bg-emerald-50 text-emerald-900'
+                          : 'border-amber-200 bg-amber-50/70 text-amber-900'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold">
+                          Publication Eligibility:{' '}
+                          {editingPublicationEval.blockers.length === 0
+                            ? editingPublicationEval.alreadyPublished
+                              ? 'Published & Eligible'
+                              : 'Ready for Manual Publish'
+                            : `Blocked (${editingPublicationEval.blockers.length})`}
+                        </span>
+                        <span className="text-[10px] font-medium uppercase tracking-wide opacity-80">
+                          Status: {editingPublicationEval.publicationStatus} (Auto-publish off)
+                        </span>
+                      </div>
+                      {editingPublicationEval.blockers.length > 0 && (
+                        <ul className="mt-1 list-disc space-y-0.5 pl-4 text-amber-800">
+                          {editingPublicationEval.blockers.map((blocker) => (
+                            <li key={blocker}>{blocker}</li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  )}
+
                   <div className="mt-3 overflow-x-auto">
-                    <table className="w-full min-w-[760px] text-left text-xs">
+                    <table className="w-full text-left text-xs">
                       <thead className="border-b border-gray-200 text-[11px] font-semibold uppercase tracking-wide text-gray-500">
                         <tr>
-                          <th className="py-2 pr-3">Variant / SKU</th>
-                          <th className="py-2 pr-3">Orig. Cost (USD)</th>
-                          <th className="py-2 pr-3">Converted (INR)</th>
-                          <th className="py-2 pr-3">Landed (INR)</th>
-                          <th className="py-2 pr-3">Selling (INR)</th>
-                          <th className="py-2 pr-3">Est. Profit (INR)</th>
-                          <th className="py-2 pr-3">Stock / Shipping</th>
-                          <th className="py-2 text-right">Active</th>
+                          <th className="py-2 pr-3">Status / Variant / SKU</th>
+                          <th className="whitespace-nowrap py-2 pr-3">Orig. (USD)</th>
+                          <th className="whitespace-nowrap py-2 pr-3">Converted (INR)</th>
+                          <th className="whitespace-nowrap py-2 pr-3">Landed (INR)</th>
+                          <th className="whitespace-nowrap py-2 pr-3">Selling (INR)</th>
+                          <th className="whitespace-nowrap py-2 pr-3">Est. Profit</th>
+                          <th className="whitespace-nowrap py-2">Stock / Shipping</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-gray-100">
                         {editingVariants.map((v) => {
+                          const vCheck = validateVariantForActivation(v);
+                          const isBusy = variantBusyId === v.variantId;
+                          const toggleDisabled = isBusy || (!v.isActive && !vCheck.valid);
                           const vPrice = calculateVariantPricingBreakdown({
                             supplierCost: v.supplierCost,
                             currency: v.currency,
@@ -1873,18 +2416,81 @@ export function AdminProducts({
                             rules: pricingRules,
                           });
                           return (
-                            <tr key={v.variantId}>
-                              <td className="py-2 pr-3">
-                                <p className="font-semibold text-[#111827]">{v.variantName}</p>
-                                <p className="font-mono text-[11px] text-gray-500">{v.supplierSKU}</p>
+                            <tr
+                              key={v.variantId}
+                              className={
+                                v.isActive
+                                  ? 'bg-emerald-50/25'
+                                  : !vCheck.valid
+                                    ? 'bg-red-50/25'
+                                    : ''
+                              }
+                            >
+                              <td className="min-w-[230px] py-2.5 pr-3 align-top">
+                                <div className="flex items-start gap-2.5">
+                                  <label
+                                    className={`mt-0.5 inline-flex shrink-0 items-center ${
+                                      toggleDisabled ? 'cursor-not-allowed opacity-60' : 'cursor-pointer'
+                                    }`}
+                                    title={
+                                      !v.isActive && !vCheck.valid
+                                        ? vCheck.blockers.join(' ')
+                                        : v.isActive
+                                          ? 'Deactivate variant'
+                                          : 'Activate variant'
+                                    }
+                                  >
+                                    <input
+                                      type="checkbox"
+                                      checked={v.isActive}
+                                      disabled={toggleDisabled}
+                                      onChange={() => void handleToggleVariantActive(v)}
+                                      aria-label={`${v.isActive ? 'Deactivate' : 'Activate'} variant ${v.variantName || v.supplierSKU}`}
+                                      className="h-4 w-4 rounded accent-[#7C3AED] disabled:cursor-not-allowed"
+                                    />
+                                  </label>
+                                  <div className="min-w-0">
+                                    <div className="flex flex-wrap items-center gap-1.5">
+                                      <p className="font-semibold text-[#111827]">{v.variantName || v.supplierSKU}</p>
+                                      <span
+                                        className={`inline-flex rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                                          isBusy
+                                            ? 'bg-purple-100 text-purple-700'
+                                            : v.isActive
+                                              ? 'bg-emerald-100 text-emerald-800'
+                                              : !vCheck.valid
+                                                ? 'bg-red-100 text-red-700'
+                                                : 'bg-gray-100 text-gray-600'
+                                        }`}
+                                      >
+                                        {isBusy
+                                          ? 'Saving…'
+                                          : v.isActive
+                                            ? 'Active'
+                                            : !vCheck.valid
+                                              ? 'Invalid'
+                                              : 'Inactive'}
+                                      </span>
+                                    </div>
+                                    <p className="font-mono text-[11px] text-gray-500">{v.supplierSKU || 'No SKU'}</p>
+                                    <p className="truncate font-mono text-[10px] text-gray-400">
+                                      CJ vid: {v.supplierVariantId || 'Missing'}
+                                    </p>
+                                    {!vCheck.valid && (
+                                      <p className="mt-1 text-[10px] font-medium text-red-700">
+                                        {vCheck.blockers.join(' ')}
+                                      </p>
+                                    )}
+                                  </div>
+                                </div>
                               </td>
-                              <td className="tabular-nums py-2 pr-3 font-medium text-[#111827]">
+                              <td className="tabular-nums whitespace-nowrap py-2.5 pr-3 align-top font-medium text-[#111827]">
                                 {v.currency === 'USD' ? formatUsd(v.supplierCost) : '—'}
                               </td>
-                              <td className="tabular-nums py-2 pr-3 font-semibold text-[#111827]">
+                              <td className="tabular-nums whitespace-nowrap py-2.5 pr-3 align-top font-semibold text-[#111827]">
                                 {formatInrWithDecimals(vPrice.convertedSupplierCostInr)}
                               </td>
-                              <td className="tabular-nums py-2 pr-3 text-gray-700">
+                              <td className="tabular-nums whitespace-nowrap py-2.5 pr-3 align-top text-gray-700">
                                 <p className="font-medium text-[#111827]">
                                   {formatInrWithDecimals(vPrice.totalLandedCostInr)}
                                 </p>
@@ -1892,7 +2498,7 @@ export function AdminProducts({
                                   Ship ₹{vPrice.shippingCostInr} + Other ₹{vPrice.otherCostsInr}
                                 </p>
                               </td>
-                              <td className="tabular-nums py-2 pr-3">
+                              <td className="tabular-nums whitespace-nowrap py-2.5 pr-3 align-top">
                                 {vPrice.effectiveSellingPriceInr > 0 ? (
                                   <span className="font-semibold text-[#111827]">
                                     {formatInr(vPrice.effectiveSellingPriceInr)}
@@ -1905,7 +2511,7 @@ export function AdminProducts({
                                   <span className="text-gray-400">—</span>
                                 )}
                               </td>
-                              <td className="tabular-nums py-2 pr-3 font-semibold">
+                              <td className="tabular-nums whitespace-nowrap py-2.5 pr-3 align-top font-semibold">
                                 {vPrice.estimatedGrossProfitInr !== null ? (
                                   <span
                                     className={
@@ -1921,26 +2527,12 @@ export function AdminProducts({
                                   <span className="text-gray-400">—</span>
                                 )}
                               </td>
-                              <td className="py-2 pr-3 text-gray-700">
-                                <p>
+                              <td className="whitespace-nowrap py-2.5 align-top text-gray-700">
+                                <p className="font-medium">
                                   {v.stockStatus}
                                   {v.verifiedStock !== null ? ` (${v.verifiedStock})` : ''}
                                 </p>
                                 <p className="text-[10px] text-gray-500">{v.shippingStatus}</p>
-                              </td>
-                              <td className="py-2 text-right">
-                                <button
-                                  type="button"
-                                  disabled={variantBusyId === v.variantId}
-                                  onClick={() => void handleToggleVariantActive(v)}
-                                  className={`rounded-md border px-2 py-1 text-[11px] font-semibold disabled:opacity-50 ${
-                                    v.isActive
-                                      ? 'border-emerald-200 bg-emerald-50 text-emerald-700'
-                                      : 'border-gray-200 bg-gray-50 text-gray-600'
-                                  }`}
-                                >
-                                  {v.isActive ? 'Active' : 'Disabled'}
-                                </button>
                               </td>
                             </tr>
                           );
@@ -1952,21 +2544,98 @@ export function AdminProducts({
               )}
 
               {/* Source Image Attribution */}
-              {editingProduct?.sourceImageAttribution && editingProduct.sourceImageAttribution.length > 0 && (
-                <div className="rounded-xl border border-gray-200 bg-[#F9FAFB] p-4">
-                  <p className="text-xs font-semibold text-[#111827]">
-                    Source Image Attribution ({editingProduct.sourceImageAttribution.length})
-                  </p>
-                  <ul className="mt-2 max-h-32 space-y-1 overflow-y-auto text-[11px] text-gray-600">
-                    {editingProduct.sourceImageAttribution.map((attr, idx) => (
-                      <li key={`${attr.sourceUrl}-${idx}`} className="flex items-center justify-between gap-2">
-                        <span className="truncate font-mono">{attr.role}: {attr.sourceUrl}</span>
-                        <span className="shrink-0 font-semibold text-gray-700">{attr.status}</span>
-                      </li>
-                    ))}
-                  </ul>
-                </div>
-              )}
+              {editingProduct?.sourceImageAttribution && editingProduct.sourceImageAttribution.length > 0 && (() => {
+                const attrList = editingProduct.sourceImageAttribution;
+                const retryableCount = attrList.filter(
+                  (a) => a.status === 'failed' || a.status === 'source_preserved'
+                ).length;
+                const isRetryingAny = retryingImageUrl !== null;
+                return (
+                  <div className="rounded-xl border border-gray-200 bg-[#F9FAFB] p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="text-xs font-semibold text-[#111827]">
+                        Source Image Attribution ({attrList.length})
+                      </p>
+                      {retryableCount > 0 && (
+                        <button
+                          type="button"
+                          disabled={isRetryingAny}
+                          onClick={() => void handleRetrySourceImages()}
+                          className="inline-flex items-center gap-1 rounded-lg border border-[#7C3AED] bg-white px-2.5 py-1 text-[11px] font-semibold text-[#7C3AED] hover:bg-[#7C3AED] hover:text-white disabled:opacity-50"
+                        >
+                          <RefreshCw
+                            className={`h-3 w-3 ${retryingImageUrl === '__all__' ? 'animate-spin' : ''}`}
+                            aria-hidden="true"
+                          />
+                          <span>
+                            {retryingImageUrl === '__all__'
+                              ? 'Retrying…'
+                              : `Retry Failed (${retryableCount})`}
+                          </span>
+                        </button>
+                      )}
+                    </div>
+                    <ul className="mt-2 max-h-48 space-y-2 overflow-y-auto text-[11px] text-gray-600">
+                      {attrList.map((attr, idx) => {
+                        const canRetry = attr.status === 'failed' || attr.status === 'source_preserved';
+                        const isThisRetrying =
+                          retryingImageUrl === '__all__' || retryingImageUrl === attr.sourceUrl;
+                        return (
+                          <li
+                            key={`${attr.sourceUrl}-${idx}`}
+                            className="rounded-lg border border-gray-200 bg-white px-2.5 py-2"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="truncate font-mono text-gray-700">
+                                {attr.role}: {attr.sourceUrl}
+                              </span>
+                              <div className="flex shrink-0 items-center gap-1.5">
+                                <span
+                                  className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                                    attr.status === 'storage_uploaded'
+                                      ? 'bg-emerald-100 text-emerald-800'
+                                      : attr.status === 'failed'
+                                        ? 'bg-red-100 text-red-700'
+                                        : attr.status === 'source_preserved'
+                                          ? 'bg-amber-100 text-amber-800'
+                                          : 'bg-gray-100 text-gray-600'
+                                  }`}
+                                >
+                                  {attr.status}
+                                </span>
+                                {canRetry && (
+                                  <button
+                                    type="button"
+                                    disabled={isRetryingAny}
+                                    onClick={() => void handleRetrySourceImages([attr.sourceUrl])}
+                                    className="inline-flex items-center gap-1 rounded border border-gray-300 bg-white px-1.5 py-0.5 text-[10px] font-semibold text-gray-700 hover:bg-gray-50 disabled:opacity-50"
+                                  >
+                                    <RefreshCw
+                                      className={`h-2.5 w-2.5 ${isThisRetrying ? 'animate-spin' : ''}`}
+                                      aria-hidden="true"
+                                    />
+                                    <span>Retry</span>
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                            {attr.error && (
+                              <p className="mt-1 text-[10px] text-red-700">
+                                Reason: {attr.error}
+                              </p>
+                            )}
+                            {!attr.error && attr.status === 'failed' && (
+                              <p className="mt-1 text-[10px] text-amber-700">
+                                No detailed error was saved on the original import. Click Retry to capture the live proxy/Storage error.
+                              </p>
+                            )}
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  </div>
+                );
+              })()}
 
               {/* Flags */}
               <div className="flex flex-wrap gap-5 text-sm">
@@ -1980,16 +2649,32 @@ export function AdminProducts({
                   />
                   <span className="font-medium text-[#111827]">Active / Visible in Store</span>
                 </label>
-                <label className="inline-flex cursor-pointer items-center gap-2">
+                <label
+                  className={`inline-flex items-center gap-2 ${
+                    formSupplierCodCheck.effectiveCodAllowed
+                      ? 'cursor-pointer'
+                      : 'cursor-not-allowed opacity-60'
+                  }`}
+                >
                   <input
                     type="checkbox"
-                    checked={form.codEligibleByProduct}
+                    disabled={!formSupplierCodCheck.effectiveCodAllowed}
+                    checked={
+                      formSupplierCodCheck.effectiveCodAllowed
+                        ? form.codEligibleByProduct
+                        : false
+                    }
                     onChange={(e) => setForm({ ...form, codEligibleByProduct: e.target.checked })}
-                    className="h-4 w-4 accent-[#7C3AED]"
+                    className="h-4 w-4 accent-[#7C3AED] disabled:opacity-50"
                   />
                   <span className="font-medium text-[#111827]">Product COD Eligible</span>
                 </label>
               </div>
+              {!formSupplierCodCheck.effectiveCodAllowed && formSupplierCodCheck.codBlockReason && (
+                <p className="-mt-3 text-[11px] font-medium text-amber-800">
+                  {formSupplierCodCheck.codBlockReason}
+                </p>
+              )}
 
               <div className="flex flex-wrap items-center justify-between gap-2.5 border-t border-gray-200 pt-4">
                 <div className="flex flex-wrap items-center gap-2">

@@ -83,15 +83,15 @@ export function HomePage() {
           <div className="flex items-start gap-3">
             <Truck className="mt-0.5 h-5 w-5 shrink-0 text-[#7C3AED]" aria-hidden="true" />
             <div>
-              <h2 className="font-heading text-sm font-semibold text-[#111827]">Free delivery over ₹999</h2>
-              <p className="mt-0.5 text-xs text-gray-600">Standard shipping charge of ₹79 shown clearly before checkout.</p>
+              <h2 className="font-heading text-sm font-semibold text-[#111827]">Transparent shipping costs</h2>
+              <p className="mt-0.5 text-xs text-gray-600">Shipping charges depend on the fulfilment partner and are confirmed before checkout.</p>
             </div>
           </div>
           <div className="flex items-start gap-3">
             <ShieldCheck className="mt-0.5 h-5 w-5 shrink-0 text-[#7C3AED]" aria-hidden="true" />
             <div>
               <h2 className="font-heading text-sm font-semibold text-[#111827]">Honest COD eligibility</h2>
-              <p className="mt-0.5 text-xs text-gray-600">Cash on Delivery appears only when supported by both item and partner.</p>
+              <p className="mt-0.5 text-xs text-gray-600">Cash on Delivery appears only for verified domestic suppliers and eligible PIN codes.</p>
             </div>
           </div>
           <div className="flex items-start gap-3">

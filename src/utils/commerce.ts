@@ -42,7 +42,11 @@ export function buildCartItemKey(productId: string, color: string, size: string)
 export function calculateCartPricing(
   cartItems: CartItem[],
   products: Product[],
-  paymentMethod: PaymentMethod = 'upi'
+  paymentMethod: PaymentMethod = 'upi',
+  options?: {
+    shippingChargeOverrideInr?: number | null;
+    shippingChargeKnownOverride?: boolean;
+  }
 ): CartPricingBreakdown {
   const productMap = new Map(products.map((p) => [p.id, p]));
 
@@ -50,6 +54,8 @@ export function calculateCartPricing(
   let subtotal = 0;
   let mrpTotal = 0;
   let maxPartnerShipping = 0;
+  let hasUnverifiedShipping = false;
+  let allVerifiedFree = true;
 
   for (const item of cartItems) {
     const product = productMap.get(item.productId);
@@ -58,20 +64,39 @@ export function calculateCartPricing(
     itemCount += item.quantity;
     subtotal += product.price * item.quantity;
     mrpTotal += Math.max(product.originalPrice, product.price) * item.quantity;
+    if (product.fulfilmentSummary.shippingChargeKnown === false) {
+      hasUnverifiedShipping = true;
+      allVerifiedFree = false;
+    } else if (!product.fulfilmentSummary.freeDeliveryEligible) {
+      allVerifiedFree = false;
+    }
     if (product.fulfilmentSummary.shippingChargeInr > maxPartnerShipping) {
       maxPartnerShipping = product.fulfilmentSummary.shippingChargeInr;
     }
   }
 
   const discountSavings = Math.max(0, mrpTotal - subtotal);
+  const hasExplicitOverride =
+    typeof options?.shippingChargeOverrideInr === 'number' &&
+    Number.isFinite(options.shippingChargeOverrideInr) &&
+    options.shippingChargeOverrideInr >= 0;
+
   const deliveryCharge =
     itemCount === 0
       ? 0
-      : subtotal >= FREE_DELIVERY_THRESHOLD_INR
-        ? 0
-        : Math.max(STANDARD_DELIVERY_FEE_INR, maxPartnerShipping);
-  const amountToFreeDelivery =
-    itemCount === 0 ? FREE_DELIVERY_THRESHOLD_INR : Math.max(0, FREE_DELIVERY_THRESHOLD_INR - subtotal);
+      : hasExplicitOverride
+        ? Math.round(options!.shippingChargeOverrideInr!)
+        : hasUnverifiedShipping
+          ? 0
+          : allVerifiedFree
+            ? 0
+            : maxPartnerShipping;
+  const effectiveUnverifiedShipping =
+    itemCount > 0 &&
+    options?.shippingChargeKnownOverride !== true &&
+    !hasExplicitOverride &&
+    hasUnverifiedShipping;
+  const amountToFreeDelivery = 0;
   const codHandlingFee = itemCount > 0 && paymentMethod === 'cod' ? COD_HANDLING_FEE_INR : 0;
   const grandTotal = subtotal + deliveryCharge + codHandlingFee;
 
@@ -81,10 +106,11 @@ export function calculateCartPricing(
     mrpTotal,
     discountSavings,
     deliveryCharge,
-    freeDeliveryThreshold: FREE_DELIVERY_THRESHOLD_INR,
+    freeDeliveryThreshold: 0,
     amountToFreeDelivery,
     codHandlingFee,
     grandTotal,
+    hasUnverifiedShipping: effectiveUnverifiedShipping,
   };
 }
 
@@ -203,7 +229,7 @@ export function validateUpiId(upiId: string): boolean {
 }
 
 export function validateIndianPincode(pincode: string): boolean {
-  return /^\d{6}$/.test(pincode.trim());
+  return /^[1-8]\d{5}$/.test(pincode.trim());
 }
 
 export function validatePhone(phone: string): boolean {

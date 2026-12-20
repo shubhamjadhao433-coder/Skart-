@@ -32,12 +32,72 @@ test('supplier adapter registry supports independent suppliers and adding new on
   assert.equal(customRegistry.listAll().length, 2);
 });
 
-test('7-factor COD engine allows COD only when ALL 7 criteria pass', () => {
-  const codProduct = allProducts.find((p) => p.id === 'prd-aura-anc-headphones')!; // ₹7,499, domestic COD-eligible
+test('7-factor COD engine blocks demo/unverified suppliers and allows COD only when ALL 7 criteria pass for a verified supplier', () => {
+  const demoProduct = allProducts.find((p) => p.id === 'prd-aura-anc-headphones')!;
+  const demoCart: CartItem[] = [
+    {
+      key: 'k-demo',
+      productId: demoProduct.id,
+      color: 'Matte Obsidian',
+      size: 'One Size',
+      quantity: 1,
+      addedAt: '',
+    },
+  ];
+  // Demo reference supplier MUST always fail Check 4 (supplier_cod)
+  const demoFail = evaluatePaymentEligibility({
+    cartItems: demoCart,
+    products: allProducts,
+    pincode: '400001',
+    shippingMethodId: 'ship-standard-ground',
+    subtotal: 7499,
+  });
+  assert.equal(demoFail.codAllowed, false);
+  assert.equal(demoFail.checks.find((c) => c.id === 'supplier_cod')?.passed, false);
+
+  // Verified live domestic supplier fixture
+  const verifiedSupplierId = 'sup-verified-mumbai';
+  const verifiedProduct = {
+    ...demoProduct,
+    id: 'prd-verified-headphones',
+    supplierId: verifiedSupplierId,
+    isDemoData: false,
+    codEligibleByProduct: true,
+    fulfilmentSummary: {
+      ...demoProduct.fulfilmentSummary,
+      supportsCod: true,
+    },
+  };
+  const verifiedSuppliers = {
+    [verifiedSupplierId]: {
+      id: verifiedSupplierId,
+      code: 'VMUM',
+      name: 'Verified Domestic Partner',
+      adapterKey: 'indian_domestic' as const,
+      supportsCod: true,
+      codNote: 'Verified COD partner.',
+      supportedShippingMethodIds: ['ship-standard-ground', 'ship-express-air'],
+      baseDeliveryDaysMin: 2,
+      baseDeliveryDaysMax: 5,
+      shippingFeeInr: 79,
+      freeShippingThresholdInr: 0,
+      warehouse: {
+        warehouseCode: 'IN-MUM-1',
+        countryCode: 'IN',
+        city: 'Mumbai',
+        dispatchHoursMin: 12,
+        dispatchHoursMax: 24,
+      },
+      returnWindowDays: 7,
+      active: true,
+      isDemoSupplier: false,
+      verificationStatus: 'verified' as const,
+    },
+  };
   const cart: CartItem[] = [
     {
       key: 'k1',
-      productId: codProduct.id,
+      productId: verifiedProduct.id,
       color: 'Matte Obsidian',
       size: 'One Size',
       quantity: 1,
@@ -45,10 +105,11 @@ test('7-factor COD engine allows COD only when ALL 7 criteria pass', () => {
     },
   ];
 
-  // Happy path: Mumbai 400001 (COD max ₹10,000) + Standard Ground (COD ok) + eligible supplier & product
+  // Happy path: Mumbai 400001 (COD max ₹10,000) + Standard Ground (COD ok) + verified eligible supplier & product
   const pass = evaluatePaymentEligibility({
     cartItems: cart,
-    products: allProducts,
+    products: [verifiedProduct],
+    suppliers: verifiedSuppliers,
     pincode: '400001',
     shippingMethodId: 'ship-standard-ground',
     subtotal: 7499,
@@ -56,10 +117,28 @@ test('7-factor COD engine allows COD only when ALL 7 criteria pass', () => {
   assert.equal(pass.codAllowed, true);
   assert.equal(pass.checks.every((c) => c.passed), true);
 
+  // Failure 0: Unverified domestic supplier MUST fail COD even if supportsCod=true
+  const unverifiedSupplierRes = evaluatePaymentEligibility({
+    cartItems: cart,
+    products: [verifiedProduct],
+    suppliers: {
+      [verifiedSupplierId]: {
+        ...verifiedSuppliers[verifiedSupplierId],
+        verificationStatus: 'unverified',
+      },
+    },
+    pincode: '400001',
+    shippingMethodId: 'ship-standard-ground',
+    subtotal: 7499,
+  });
+  assert.equal(unverifiedSupplierRes.codAllowed, false);
+  assert.equal(unverifiedSupplierRes.checks.find((c) => c.id === 'supplier_cod')?.passed, false);
+
   // Failure 1: Shipping method does not support COD (Express Air)
   const failShipping = evaluatePaymentEligibility({
     cartItems: cart,
-    products: allProducts,
+    products: [verifiedProduct],
+    suppliers: verifiedSuppliers,
     pincode: '400001',
     shippingMethodId: 'ship-express-air',
     subtotal: 7499,
@@ -73,7 +152,8 @@ test('7-factor COD engine allows COD only when ALL 7 criteria pass', () => {
   // Failure 2: PIN code is serviceable but COD disabled (700001 Kolkata)
   const failPinCod = evaluatePaymentEligibility({
     cartItems: cart,
-    products: allProducts,
+    products: [verifiedProduct],
+    suppliers: verifiedSuppliers,
     pincode: '700001',
     shippingMethodId: 'ship-standard-ground',
     subtotal: 7499,
@@ -84,7 +164,8 @@ test('7-factor COD engine allows COD only when ALL 7 criteria pass', () => {
   // Failure 3: Unknown/unverified PIN code never defaults to COD
   const failUnknownPin = evaluatePaymentEligibility({
     cartItems: cart,
-    products: allProducts,
+    products: [verifiedProduct],
+    suppliers: verifiedSuppliers,
     pincode: '999999',
     shippingMethodId: 'ship-standard-ground',
     subtotal: 7499,
@@ -98,7 +179,8 @@ test('7-factor COD engine allows COD only when ALL 7 criteria pass', () => {
   // Failure 4: PIN code COD cap exceeded (Jaipur 302001 max ₹5,000, item ₹7,499)
   const failPinCap = evaluatePaymentEligibility({
     cartItems: cart,
-    products: allProducts,
+    products: [verifiedProduct],
+    suppliers: verifiedSuppliers,
     pincode: '302001',
     shippingMethodId: 'ship-standard-ground',
     subtotal: 7499,
@@ -109,7 +191,8 @@ test('7-factor COD engine allows COD only when ALL 7 criteria pass', () => {
   // Failure 5: Admin disables COD globally
   const failAdmin = evaluatePaymentEligibility({
     cartItems: cart,
-    products: allProducts,
+    products: [verifiedProduct],
+    suppliers: verifiedSuppliers,
     pincode: '400001',
     shippingMethodId: 'ship-standard-ground',
     subtotal: 7499,

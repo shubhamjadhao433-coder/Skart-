@@ -2,60 +2,99 @@ import { FormEvent, useEffect, useMemo, useState } from 'react';
 import {
   AlertCircle,
   CheckCircle2,
+  Clock,
+  CreditCard,
+  Loader2,
+  MapPin,
   Package,
+  RefreshCw,
   ShieldAlert,
-  Smartphone,
+  ShieldCheck,
+  Trash2,
   Truck,
   Wallet,
   XCircle,
 } from 'lucide-react';
 import { Breadcrumb } from '../components/Breadcrumb';
 import { useStore } from '../context/StoreContext';
-import { SHIPPING_METHODS } from '../data/shippingAndCod';
 import { evaluatePaymentEligibility } from '../services/payment/paymentEligibilityEngine';
+import {
+  createServerPaymentOrder,
+  fetchRazorpayPublicConfig,
+  fetchServerShippingQuote,
+  openRazorpayStandardCheckout,
+  verifyServerPayment,
+  type ServerShippingQuoteResponse,
+} from '../services/payment/razorpayClient';
+import {
+  evaluateCartShipping,
+  validateIndiaPinCode,
+} from '../services/shipping/shippingEngine';
 import type { CustomerAddress, Order, PaymentMethod } from '../types/order';
+import type { PublicPaymentRecord, RazorpayPublicConfig } from '../types/paymentGateway';
 import {
   calculateCartPricing,
   formatInr,
   validateCheckoutAddress,
-  validateUpiId,
 } from '../utils/commerce';
+
+type CheckoutOutcome =
+  | { kind: 'none' }
+  | { kind: 'draft_placed'; order: Order }
+  | { kind: 'payment_success'; payment: PublicPaymentRecord }
+  | { kind: 'payment_pending'; paymentId: string; orderId: string; message: string }
+  | { kind: 'payment_failed'; paymentId?: string; orderId?: string; reason: string };
 
 export function CheckoutPage() {
   const {
     cartItems,
+    cartSyncing,
+    cartValidation,
+    removeUnavailableCartItems,
+    removeFromCart,
     products,
     location,
+    shippingMethods,
+    pincodeRules,
+    codSettings,
+    shippingConfig,
     currentUser,
     firebaseUser,
     navigate,
     placeOrderDraft,
+    clearCart,
   } = useStore();
   const productMap = useMemo(() => new Map(products.map((p) => [p.id, p])), [products]);
+  const validCartItems = cartValidation.validCartItems;
+  const unavailableItems = cartValidation.unavailableItems;
 
-  // Determine which shipping methods are supported across ALL cart items
   const availableShippingMethods = useMemo(() => {
-    const cartProducts = cartItems
+    const cartProducts = validCartItems
       .map((item) => productMap.get(item.productId))
       .filter((p): p is NonNullable<typeof p> => Boolean(p));
 
-    if (cartProducts.length === 0) return SHIPPING_METHODS;
+    if (cartProducts.length === 0) return shippingMethods;
 
-    const compatible = SHIPPING_METHODS.filter((method) =>
+    const compatible = shippingMethods.filter((method) =>
       cartProducts.every((p) => p.fulfilmentSummary.supportedShippingMethodIds.includes(method.id))
     );
-    return compatible.length > 0 ? compatible : SHIPPING_METHODS;
-  }, [cartItems, productMap]);
+    return compatible.length > 0 ? compatible : shippingMethods;
+  }, [validCartItems, productMap, shippingMethods]);
 
   const [shippingMethodId, setShippingMethodId] = useState<string>(
     () => availableShippingMethods[0]?.id ?? 'ship-standard-ground'
   );
   const [paymentMethod, setPaymentMethod] = useState<PaymentMethod>('upi');
-  const [upiId, setUpiId] = useState('');
-  const [upiError, setUpiError] = useState('');
   const [errors, setErrors] = useState<Record<string, string>>({});
-  const [submitting, setSubmitting] = useState(false);
-  const [placedOrder, setPlacedOrder] = useState<Order | null>(null);
+  const [gatewayConfig, setGatewayConfig] = useState<RazorpayPublicConfig | null>(null);
+  const [gatewayConfigError, setGatewayConfigError] = useState('');
+  const [serverQuote, setServerQuote] = useState<ServerShippingQuoteResponse | null>(null);
+  const [serverQuoteLoading, setServerQuoteLoading] = useState(false);
+  const [serverQuoteError, setServerQuoteError] = useState('');
+  const [processingState, setProcessingState] = useState<
+    'idle' | 'creating_order' | 'awaiting_checkout' | 'verifying_signature' | 'submitting_cod'
+  >('idle');
+  const [outcome, setOutcome] = useState<CheckoutOutcome>({ kind: 'none' });
 
   const [address, setAddress] = useState<CustomerAddress>({
     fullName: currentUser?.fullName ?? firebaseUser?.displayName ?? '',
@@ -69,6 +108,25 @@ export function CheckoutPage() {
   });
 
   useEffect(() => {
+    let active = true;
+    fetchRazorpayPublicConfig()
+      .then((cfg) => {
+        if (active) {
+          setGatewayConfig(cfg);
+          setGatewayConfigError('');
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setGatewayConfigError('Unable to check payment gateway availability right now.');
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
     if (!availableShippingMethods.some((m) => m.id === shippingMethodId)) {
       setShippingMethodId(availableShippingMethods[0]?.id ?? 'ship-standard-ground');
     }
@@ -77,47 +135,346 @@ export function CheckoutPage() {
   const selectedShippingMethod =
     availableShippingMethods.find((m) => m.id === shippingMethodId) ?? availableShippingMethods[0];
 
-  const basePricing = useMemo(
-    () => calculateCartPricing(cartItems, products, paymentMethod),
-    [cartItems, products, paymentMethod]
+  const validItemsSignature = useMemo(
+    () => validCartItems.map((it) => `${it.productId}:${it.quantity}:${it.color}:${it.size}`).join('|'),
+    [validCartItems]
   );
 
-  // Live 7-Factor Payment & COD Eligibility Engine
+  useEffect(() => {
+    const pinCheck = validateIndiaPinCode(address.pincode);
+    if (!pinCheck.valid || validCartItems.length === 0) {
+      setServerQuote(null);
+      setServerQuoteLoading(false);
+      setServerQuoteError('');
+      return;
+    }
+
+    let active = true;
+    setServerQuoteLoading(true);
+    setServerQuoteError('');
+    const timer = window.setTimeout(() => {
+      fetchServerShippingQuote({
+        pincode: pinCheck.pincode,
+        shippingMethodId: selectedShippingMethod?.id,
+        items: validCartItems.map((it) => ({
+          productId: it.productId,
+          color: it.color,
+          size: it.size,
+          quantity: it.quantity,
+        })),
+      })
+        .then((quote) => {
+          if (!active) return;
+          setServerQuote(quote);
+          setServerQuoteError('');
+        })
+        .catch((err) => {
+          if (!active) return;
+          setServerQuote(null);
+          setServerQuoteError(
+            err instanceof Error ? err.message : 'Unable to refresh server shipping quote.'
+          );
+        })
+        .finally(() => {
+          if (active) setServerQuoteLoading(false);
+        });
+    }, 320);
+
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [address.pincode, selectedShippingMethod?.id, validItemsSignature, validCartItems]);
+
+  const clientShippingEval = useMemo(
+    () =>
+      evaluateCartShipping({
+        cartItems: validCartItems,
+        products,
+        pincode: address.pincode,
+        selectedShippingMethod: selectedShippingMethod ?? null,
+        shippingConfig,
+        pincodeRules,
+        codSettings,
+      }),
+    [address.pincode, codSettings, pincodeRules, products, selectedShippingMethod, shippingConfig, validCartItems]
+  );
+
+  const activeShippingEval = serverQuote ?? clientShippingEval;
+  const effectiveDeliveryCharge =
+    validCartItems.length > 0 && activeShippingEval.allShipmentsAvailable
+      ? activeShippingEval.totalShippingInr
+      : 0;
+
+  const basePricing = useMemo(
+    () =>
+      calculateCartPricing(validCartItems, products, paymentMethod, {
+        shippingChargeOverrideInr:
+          validCartItems.length > 0 && activeShippingEval.allShipmentsAvailable
+            ? effectiveDeliveryCharge
+            : null,
+        shippingChargeKnownOverride: activeShippingEval.allShipmentsAvailable,
+      }),
+    [activeShippingEval.allShipmentsAvailable, effectiveDeliveryCharge, paymentMethod, products, validCartItems]
+  );
+
+  // Live 7-Factor Payment & COD Eligibility Engine (strictly disables COD for CJ/demo/unverified suppliers)
   const eligibility = useMemo(
     () =>
       evaluatePaymentEligibility({
-        cartItems,
+        cartItems: validCartItems,
         products,
         pincode: address.pincode,
         shippingMethodId: selectedShippingMethod?.id ?? null,
         subtotal: basePricing.subtotal,
-        shippingMethods: SHIPPING_METHODS,
+        adminSettings: codSettings,
+        shippingMethods,
+        pincodeRules,
+        shippingConfig,
       }),
-    [cartItems, products, address.pincode, selectedShippingMethod?.id, basePricing.subtotal]
+    [
+      validCartItems,
+      products,
+      address.pincode,
+      selectedShippingMethod?.id,
+      basePricing.subtotal,
+      codSettings,
+      shippingMethods,
+      pincodeRules,
+      shippingConfig,
+    ]
   );
 
-  // Force back to prepaid UPI whenever ANY of the 7 checks fails
   useEffect(() => {
     if (!eligibility.codAllowed && paymentMethod === 'cod') {
       setPaymentMethod('upi');
     }
   }, [eligibility.codAllowed, paymentMethod]);
 
-  const effectiveDeliveryCharge = useMemo(() => {
-    if (cartItems.length === 0 || !selectedShippingMethod) return 0;
-    if (
-      selectedShippingMethod.freeAboveInr !== null &&
-      basePricing.subtotal >= selectedShippingMethod.freeAboveInr
-    ) {
-      return 0;
-    }
-    return selectedShippingMethod.baseChargeInr;
-  }, [basePricing.subtotal, cartItems.length, selectedShippingMethod]);
-
   const codFee = paymentMethod === 'cod' && eligibility.codAllowed ? eligibility.codHandlingFeeInr : 0;
   const grandTotal = basePricing.subtotal + effectiveDeliveryCharge + codFee;
+  const submitting = processingState !== 'idle';
+  const hasBlockingIssues =
+    cartSyncing ||
+    unavailableItems.length > 0 ||
+    validCartItems.length === 0 ||
+    !activeShippingEval.serviceability.serviceable ||
+    !activeShippingEval.allShipmentsAvailable;
 
-  if (placedOrder) {
+  const startOnlinePayment = async () => {
+    if (!selectedShippingMethod || hasBlockingIssues) return;
+    if (!firebaseUser) {
+      setOutcome({
+        kind: 'payment_failed',
+        reason: 'Please sign in to your SKART account before paying online.',
+      });
+      return;
+    }
+
+    setProcessingState('creating_order');
+    setOutcome({ kind: 'none' });
+    try {
+      const orderResp = await createServerPaymentOrder({
+        items: validCartItems.map((it) => ({
+          productId: it.productId,
+          color: it.color,
+          size: it.size,
+          quantity: it.quantity,
+        })),
+        shippingMethodId: selectedShippingMethod.id,
+        deliveryAddress: address,
+        clientExpectedTotalInr: grandTotal,
+      });
+
+      setProcessingState('awaiting_checkout');
+      await openRazorpayStandardCheckout({
+        order: orderResp,
+        onSuccess: (response) => {
+          void (async () => {
+            setProcessingState('verifying_signature');
+            try {
+              const verifiedResp = await verifyServerPayment({
+                paymentId: orderResp.paymentId,
+                orderId: orderResp.orderId,
+                razorpayOrderId: response.razorpay_order_id,
+                razorpayPaymentId: response.razorpay_payment_id,
+                razorpaySignature: response.razorpay_signature,
+              });
+              if (verifiedResp.verified && verifiedResp.payment) {
+                clearCart();
+                setOutcome({ kind: 'payment_success', payment: verifiedResp.payment });
+              } else {
+                setOutcome({
+                  kind: 'payment_failed',
+                  paymentId: orderResp.paymentId,
+                  orderId: orderResp.orderId,
+                  reason: verifiedResp.message || 'Payment verification failed. Order was not marked paid.',
+                });
+              }
+            } catch (verifyErr) {
+              setOutcome({
+                kind: 'payment_pending',
+                paymentId: orderResp.paymentId,
+                orderId: orderResp.orderId,
+                message:
+                  verifyErr instanceof Error
+                    ? `${verifyErr.message} Your payment status will be reconciled via webhook.`
+                    : 'Unable to verify payment signature right now. Please check your Account order history.',
+              });
+            } finally {
+              setProcessingState('idle');
+            }
+          })();
+        },
+        onFailure: (failure) => {
+          const reason =
+            failure.error?.description ||
+            failure.error?.reason ||
+            'Payment was declined or could not be completed.';
+          void verifyServerPayment({
+            paymentId: orderResp.paymentId,
+            orderId: orderResp.orderId,
+            razorpayOrderId: orderResp.razorpayOrderId,
+            razorpayPaymentId: '',
+            razorpaySignature: '',
+            clientReportedFailure: {
+              code: failure.error?.code,
+              description: failure.error?.description,
+              reason: failure.error?.reason,
+            },
+          }).catch(() => {});
+          setProcessingState('idle');
+          setOutcome({
+            kind: 'payment_failed',
+            paymentId: orderResp.paymentId,
+            orderId: orderResp.orderId,
+            reason,
+          });
+        },
+        onDismiss: () => {
+          setProcessingState('idle');
+          setOutcome({
+            kind: 'payment_pending',
+            paymentId: orderResp.paymentId,
+            orderId: orderResp.orderId,
+            message:
+              'Checkout was closed before payment completed. No confirmed paid order was created. Your cart remains intact and you can retry below.',
+          });
+        },
+      });
+    } catch (err) {
+      setProcessingState('idle');
+      setOutcome({
+        kind: 'payment_failed',
+        reason: err instanceof Error ? err.message : 'Unable to initialize online payment.',
+      });
+    }
+  };
+
+  // Verified Online Payment Success Screen
+  if (outcome.kind === 'payment_success') {
+    const p = outcome.payment;
+    return (
+      <div className="mx-auto max-w-3xl px-4 py-12 sm:px-6 lg:px-8">
+        <div className="rounded-2xl border border-emerald-200 bg-white p-6 sm:p-10">
+          <div className="flex items-center gap-3 text-emerald-700">
+            <CheckCircle2 className="h-8 w-8 shrink-0" aria-hidden="true" />
+            <div>
+              <h1 className="font-heading text-2xl font-bold text-[#111827]">
+                Payment Verified &amp; Order Confirmed
+              </h1>
+              <p className="text-sm text-gray-600">
+                Order ID:{' '}
+                <span className="tabular-nums font-semibold text-[#111827]">{p.orderId}</span> ·{' '}
+                Payment ID:{' '}
+                <span className="tabular-nums font-semibold text-[#111827]">{p.paymentId}</span>
+              </p>
+            </div>
+          </div>
+
+          <div className="mt-6 flex items-start gap-2.5 rounded-xl bg-emerald-50 p-4 text-xs leading-relaxed text-emerald-900">
+            <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600" aria-hidden="true" />
+            <span>
+              Razorpay payment signature verified on the server ({p.mode.toUpperCase()} mode).
+              {p.hasCjItems
+                ? ' Cross-border items are queued for separate server-side inventory and shipping review before supplier ordering.'
+                : ' Your order is confirmed and queued for fulfilment review.'}
+            </span>
+          </div>
+
+          <dl className="mt-6 grid grid-cols-1 gap-4 border-y border-gray-200 py-5 text-sm sm:grid-cols-2">
+            <div>
+              <dt className="text-xs text-gray-500">Razorpay Payment Reference</dt>
+              <dd className="mt-0.5 font-mono text-xs font-semibold text-[#111827]">
+                {p.razorpayPaymentId ?? 'Pending webhook sync'}
+              </dd>
+            </div>
+            <div>
+              <dt className="text-xs text-gray-500">Razorpay Order Reference</dt>
+              <dd className="mt-0.5 font-mono text-xs font-semibold text-[#111827]">
+                {p.razorpayOrderId}
+              </dd>
+            </div>
+            <div>
+              <dt className="text-xs text-gray-500">Verified Status</dt>
+              <dd className="mt-0.5 font-medium capitalize text-emerald-700">
+                {p.status.replace('_', ' ')} · {p.orderStatus.replace('_', ' ')}
+              </dd>
+            </div>
+            <div>
+              <dt className="text-xs text-gray-500">Verified Amount Paid</dt>
+              <dd className="tabular-nums mt-0.5 font-heading text-lg font-bold text-[#111827]">
+                {formatInr(p.amountInr)}
+              </dd>
+            </div>
+          </dl>
+
+          <div className="mt-6 space-y-2.5">
+            <h2 className="font-heading text-sm font-semibold text-[#111827]">Order Items</h2>
+            {p.itemSummary.map((item, idx) => (
+              <div
+                key={`${item.productId}-${idx}`}
+                className="flex items-center justify-between gap-4 text-sm"
+              >
+                <div>
+                  <p className="font-medium text-[#111827]">
+                    {item.name} × {item.quantity}
+                  </p>
+                  <p className="text-xs text-gray-500">
+                    {item.color} · {item.size}
+                  </p>
+                </div>
+                <span className="tabular-nums font-medium text-[#111827]">
+                  {formatInr(item.lineTotalInr)}
+                </span>
+              </div>
+            ))}
+          </div>
+
+          <div className="mt-8 flex flex-wrap gap-3">
+            <button
+              type="button"
+              onClick={() => navigate('/account')}
+              className="rounded-lg bg-[#7C3AED] px-6 py-3 text-sm font-semibold text-white hover:bg-[#6D28D9]"
+            >
+              View Payment History
+            </button>
+            <button
+              type="button"
+              onClick={() => navigate('/products')}
+              className="rounded-lg border border-gray-300 bg-white px-6 py-3 text-sm font-semibold text-[#111827] hover:bg-gray-50"
+            >
+              Continue Shopping
+            </button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // COD / Draft Order Submitted Screen
+  if (outcome.kind === 'draft_placed') {
+    const placedOrder = outcome.order;
     return (
       <div className="mx-auto max-w-3xl px-4 py-12 sm:px-6 lg:px-8">
         <div className="rounded-2xl border border-gray-200 bg-white p-6 sm:p-10">
@@ -162,8 +519,7 @@ export function CheckoutPage() {
             <div>
               <dt className="text-xs text-gray-500">Shipping &amp; Payment Preference</dt>
               <dd className="mt-0.5 font-medium text-[#111827]">
-                {placedOrder.shippingMethodName ?? 'Standard Ground'} ·{' '}
-                {placedOrder.paymentMethod === 'upi' ? 'UPI (Prepaid)' : 'Cash on Delivery'}
+                {placedOrder.shippingMethodName ?? 'Standard Ground'} · Cash on Delivery
               </dd>
               <dd className="text-xs text-gray-500">Status: Pending Server Verification</dd>
             </div>
@@ -174,28 +530,6 @@ export function CheckoutPage() {
               </dd>
             </div>
           </dl>
-
-          <div className="mt-6 space-y-2.5">
-            <h2 className="font-heading text-sm font-semibold text-[#111827]">Order Items</h2>
-            {placedOrder.items.map((item, idx) => (
-              <div
-                key={`${item.productId}-${idx}`}
-                className="flex items-center justify-between gap-4 text-sm"
-              >
-                <div>
-                  <p className="font-medium text-[#111827]">
-                    {item.name} × {item.quantity}
-                  </p>
-                  <p className="text-xs text-gray-500">
-                    {item.color} · {item.size}
-                  </p>
-                </div>
-                <span className="tabular-nums font-medium text-[#111827]">
-                  {formatInr(item.lineTotal)}
-                </span>
-              </div>
-            ))}
-          </div>
 
           <div className="mt-8 flex flex-wrap gap-3">
             <button
@@ -253,45 +587,34 @@ export function CheckoutPage() {
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     const validation = validateCheckoutAddress(address);
-    let hasError = Object.keys(validation).length > 0;
     setErrors(validation);
+    if (Object.keys(validation).length > 0 || !selectedShippingMethod || hasBlockingIssues) return;
 
-    if (paymentMethod === 'upi') {
-      if (!validateUpiId(upiId)) {
-        setUpiError('Enter a valid UPI ID format (for example: name@bank).');
-        hasError = true;
-      } else {
-        setUpiError('');
+    if (paymentMethod === 'cod') {
+      if (!eligibility.codAllowed || !activeShippingEval.codAllowedForCart) return;
+      setProcessingState('submitting_cod');
+      try {
+        const order = await placeOrderDraft({
+          customer: address,
+          paymentMethod: 'cod',
+          shippingMethodId: selectedShippingMethod.id,
+          shippingMethodName: selectedShippingMethod.name,
+          deliveryChargeOverride: effectiveDeliveryCharge,
+          estimatedDaysMinOverride: selectedShippingMethod.estimatedDaysMin,
+          estimatedDaysMaxOverride: selectedShippingMethod.estimatedDaysMax,
+        });
+        setOutcome({ kind: 'draft_placed', order });
+      } finally {
+        setProcessingState('idle');
       }
-    } else {
-      setUpiError('');
-    }
-
-    if (paymentMethod === 'cod' && !eligibility.codAllowed) {
       return;
     }
 
-    if (hasError || !selectedShippingMethod) return;
-
-    setSubmitting(true);
-    try {
-      const order = await placeOrderDraft({
-        customer: address,
-        paymentMethod,
-        shippingMethodId: selectedShippingMethod.id,
-        shippingMethodName: selectedShippingMethod.name,
-        deliveryChargeOverride: effectiveDeliveryCharge,
-        estimatedDaysMinOverride: selectedShippingMethod.estimatedDaysMin,
-        estimatedDaysMaxOverride: selectedShippingMethod.estimatedDaysMax,
-        upiId: paymentMethod === 'upi' ? upiId : undefined,
-      });
-      setPlacedOrder(order);
-    } finally {
-      setSubmitting(false);
-    }
+    await startOnlinePayment();
   };
 
   const passedCount = eligibility.checks.filter((c) => c.passed).length;
+  const gatewayReady = Boolean(gatewayConfig?.configured && gatewayConfig.checkoutEnabled);
 
   return (
     <div className="mx-auto max-w-7xl px-4 py-8 sm:px-6 lg:px-8">
@@ -306,20 +629,148 @@ export function CheckoutPage() {
       <div className="mb-8">
         <h1 className="font-heading text-3xl font-bold text-[#111827]">Checkout</h1>
         <p className="mt-1 flex items-center gap-2 text-sm text-gray-600">
-          <ShieldAlert className="h-4 w-4 text-[#F97316]" aria-hidden="true" />
-          <span>
-            No live payment gateway or supplier dispatch is connected yet. Submitting saves a
-            pending-verification order draft only.
-          </span>
+          {gatewayReady ? (
+            <>
+              <ShieldCheck className="h-4 w-4 text-emerald-600" aria-hidden="true" />
+              <span>
+                Razorpay Checkout ready ({gatewayConfig?.mode.toUpperCase()} mode). Prices are
+                re-verified on the server before payment.
+              </span>
+            </>
+          ) : (
+            <>
+              <ShieldAlert className="h-4 w-4 text-[#F97316]" aria-hidden="true" />
+              <span>
+                {gatewayConfigError ||
+                  gatewayConfig?.message ||
+                  'Checking payment gateway availability…'}
+              </span>
+            </>
+          )}
         </p>
       </div>
+
+      {/* Stale / Deleted / Unpublished Product Recovery Alert */}
+      {unavailableItems.length > 0 && (
+        <div
+          role="alert"
+          data-testid="checkout-unavailable-banner"
+          className="mb-6 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-900"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-4">
+            <div className="flex items-start gap-2.5">
+              <AlertCircle className="mt-0.5 h-5 w-5 shrink-0 text-red-600" aria-hidden="true" />
+              <div>
+                <p className="font-semibold">
+                  {unavailableItems.length} item(s) in your cart cannot be ordered
+                </p>
+                <p className="mt-0.5 text-xs text-red-800">
+                  Remove unavailable items to continue checkout with your remaining valid products.
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              data-testid="checkout-remove-unavailable-all"
+              onClick={removeUnavailableCartItems}
+              className="rounded-lg bg-red-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-red-800"
+            >
+              Remove Unavailable Items
+            </button>
+          </div>
+          <ul className="mt-3 space-y-1.5 border-t border-red-200 pt-2.5 text-xs">
+            {unavailableItems.map((entry) => (
+              <li key={entry.cartItem.key} className="flex items-center justify-between gap-3">
+                <span>
+                  <span className="font-semibold text-[#111827]">
+                    {entry.product?.name ?? entry.canonicalProductId}
+                  </span>{' '}
+                  — {entry.message}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => removeFromCart(entry.cartItem.key)}
+                  className="inline-flex shrink-0 items-center gap-1 font-semibold text-red-700 hover:underline"
+                >
+                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Remove</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {cartSyncing && (
+        <p className="mb-4 text-xs text-gray-500">Verifying cart items against SKART catalogue…</p>
+      )}
+
+      {/* Inline Payment Failure / Pending Alerts with Retry */}
+      {outcome.kind === 'payment_failed' && (
+        <div
+          role="alert"
+          className="mb-6 flex flex-wrap items-start justify-between gap-4 rounded-xl border border-red-200 bg-red-50 p-4 text-sm text-red-900"
+        >
+          <div className="flex items-start gap-2.5">
+            <XCircle className="mt-0.5 h-5 w-5 shrink-0 text-red-600" aria-hidden="true" />
+            <div>
+              <p className="font-semibold">Payment Not Completed</p>
+              <p className="mt-0.5 text-xs leading-relaxed">{outcome.reason}</p>
+              {outcome.paymentId && (
+                <p className="mt-1 font-mono text-[11px] text-red-800">
+                  Ref: {outcome.paymentId} {outcome.orderId ? `· Order ${outcome.orderId}` : ''}
+                </p>
+              )}
+            </div>
+          </div>
+          {gatewayReady && firebaseUser && !hasBlockingIssues && (
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={() => void startOnlinePayment()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-red-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-red-800 disabled:opacity-60"
+            >
+              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+              Retry Payment
+            </button>
+          )}
+        </div>
+      )}
+
+      {outcome.kind === 'payment_pending' && (
+        <div
+          role="status"
+          className="mb-6 flex flex-wrap items-start justify-between gap-4 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900"
+        >
+          <div className="flex items-start gap-2.5">
+            <Clock className="mt-0.5 h-5 w-5 shrink-0 text-amber-600" aria-hidden="true" />
+            <div>
+              <p className="font-semibold">Payment Pending Verification</p>
+              <p className="mt-0.5 text-xs leading-relaxed">{outcome.message}</p>
+              <p className="mt-1 font-mono text-[11px] text-amber-800">
+                Payment Ref: {outcome.paymentId} · Order {outcome.orderId}
+              </p>
+            </div>
+          </div>
+          {gatewayReady && firebaseUser && !hasBlockingIssues && (
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={() => void startOnlinePayment()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[#111827] px-3.5 py-2 text-xs font-semibold text-white hover:bg-[#7C3AED] disabled:opacity-60"
+            >
+              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+              Retry Payment
+            </button>
+          )}
+        </div>
+      )}
 
       <form
         onSubmit={(e) => void handleSubmit(e)}
         noValidate
         className="grid grid-cols-1 gap-8 lg:grid-cols-12"
       >
-        {/* Left: Customer + Address + Shipping + Payment Eligibility */}
         <div className="space-y-6 lg:col-span-8">
           {/* Customer Details */}
           <section className="rounded-2xl border border-gray-200 bg-white p-6">
@@ -435,7 +886,7 @@ export function CheckoutPage() {
 
               <div className="sm:col-span-2">
                 <label htmlFor="chk-pincode" className="block text-sm font-medium text-[#111827]">
-                  Delivery PIN Code (drives live COD verification)
+                  Delivery PIN Code (India-wide shipping &amp; live COD check)
                 </label>
                 <div className="mt-1.5 flex flex-wrap items-center gap-2">
                   <input
@@ -448,25 +899,47 @@ export function CheckoutPage() {
                     placeholder="400001"
                     className="tabular-nums w-40 rounded-lg border border-gray-300 px-3.5 py-2.5 text-sm focus:border-[#7C3AED] focus:outline-none"
                   />
-                  <span className="text-xs text-gray-500">
-                    Try: 400001 (Mumbai, ₹10k cap) · 302001 (Jaipur, ₹5k cap) · 700001 (Kolkata, UPI only)
+                  <span className="inline-flex items-center gap-1 text-xs text-gray-500">
+                    <MapPin className="h-3.5 w-3.5 text-[#7C3AED]" aria-hidden="true" />
+                    Any valid 6-digit Indian PIN code (e.g. 400001, 440001, 682001, 700001)
                   </span>
                 </div>
                 {errors.pincode && <p className="mt-1 text-xs text-red-600">{errors.pincode}</p>}
+                {address.pincode.length === 6 && (
+                  <p
+                    data-testid="checkout-pincode-status"
+                    className={`mt-1.5 text-xs ${
+                      activeShippingEval.serviceability.serviceable ? 'text-emerald-700' : 'text-red-600'
+                    }`}
+                  >
+                    {serverQuoteLoading
+                      ? 'Checking authoritative shipping quote for this PIN code…'
+                      : serverQuoteError
+                        ? `${activeShippingEval.serviceability.reason} (${serverQuoteError})`
+                        : activeShippingEval.serviceability.reason}
+                  </p>
+                )}
               </div>
             </div>
           </section>
 
-          {/* Shipping Method Selector */}
+          {/* Shipping Method Selector & Supplier Shipment Breakdown */}
           <section className="rounded-2xl border border-gray-200 bg-white p-6">
             <div className="flex items-center gap-2">
               <Truck className="h-5 w-5 text-[#7C3AED]" aria-hidden="true" />
-              <h2 className="font-heading text-lg font-bold text-[#111827]">3. Shipping Method</h2>
+              <h2 className="font-heading text-lg font-bold text-[#111827]">
+                3. Shipping Method &amp; Supplier Shipments
+              </h2>
             </div>
             <p className="mt-1 text-xs text-gray-500">
-              Your selected shipping lane determines delivery speed, charges, and whether Cash on
-              Delivery is supported.
+              Your selected shipping lane applies to eligible domestic hubs; cross-border CJdropshipping orders ship separately via tracked international lines.
             </p>
+
+            {activeShippingEval.isMixedSupplierCart && (
+              <div className="mt-3 rounded-xl border border-purple-200 bg-[#F5F3FF] px-4 py-3 text-xs leading-relaxed text-[#5B21B6]">
+                {activeShippingEval.mixedCartNotice}
+              </div>
+            )}
 
             <div className="mt-4 space-y-3">
               {availableShippingMethods.map((method) => {
@@ -496,12 +969,12 @@ export function CheckoutPage() {
                         <p className="text-sm font-semibold text-[#111827]">
                           {method.name}
                           <span className="ml-2 text-xs font-medium text-gray-500">
-                            {method.supportsCod ? 'COD-capable lane' : 'Prepaid UPI only'}
+                            {method.supportsCod ? 'COD-capable lane' : 'Prepaid only'}
                           </span>
                         </p>
                         <p className="mt-0.5 text-xs text-gray-600">{method.description}</p>
                         <p className="mt-1 text-xs text-gray-500">
-                          Est. {method.estimatedDaysMin}–{method.estimatedDaysMax} business days ·{' '}
+                          Base lane {method.estimatedDaysMin}–{method.estimatedDaysMax} business days ·{' '}
                           {method.carrierLabel}
                         </p>
                       </div>
@@ -517,20 +990,57 @@ export function CheckoutPage() {
                 );
               })}
             </div>
+
+            {activeShippingEval.shipments.length > 0 && (
+              <div data-testid="checkout-shipment-breakdown" className="mt-5 space-y-2.5 border-t border-gray-200 pt-4">
+                <p className="text-xs font-semibold uppercase tracking-wide text-gray-500">
+                  Shipment Breakdown ({activeShippingEval.shipments.length})
+                </p>
+                {activeShippingEval.shipments.map((sh) => (
+                  <div
+                    key={sh.shipmentKey}
+                    className={`rounded-xl border p-3.5 text-xs ${
+                      sh.available ? 'border-gray-200 bg-[#F9FAFB]' : 'border-red-200 bg-red-50'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <p className="font-semibold text-[#111827]">{sh.supplierLabel}</p>
+                      <span className="tabular-nums font-semibold text-[#111827]">
+                        {!sh.available
+                          ? 'Unavailable'
+                          : sh.shippingChargeInr === 0
+                            ? 'Free'
+                            : formatInr(sh.shippingChargeInr)}
+                      </span>
+                    </div>
+                    <p className="mt-1 text-gray-600">
+                      {sh.items.map((i) => `${i.name} × ${i.quantity}`).join(', ')}
+                    </p>
+                    <p className={`mt-1 ${sh.available ? 'text-gray-600' : 'text-red-700'}`}>
+                      {sh.available
+                        ? `Est. ${sh.estimatedDeliveryLabel} · ${sh.carrierLabel} · ${
+                            sh.prepaidOnly ? 'Prepaid Only' : 'COD Checked'
+                          }`
+                        : sh.reason}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            )}
           </section>
 
           {/* Payment Options & 7-Factor COD Eligibility Engine */}
           <section className="rounded-2xl border border-gray-200 bg-white p-6">
-            <h2 className="font-heading text-lg font-bold text-[#111827]">4. Payment Eligibility</h2>
+            <h2 className="font-heading text-lg font-bold text-[#111827]">4. Payment Method</h2>
             <p className="mt-1 text-xs text-gray-500">
-              No payment is charged here. Cash on Delivery is unlocked strictly after verifying all
-              7 rules across store policy, PIN code, supplier, product, shipping method, and order
-              value limits.
+              Online payments are processed securely via Razorpay Standard Checkout and verified by
+              our server with HMAC SHA-256 signatures.
             </p>
 
             <div className="mt-5 space-y-3">
-              {/* UPI */}
+              {/* Razorpay Online Payment */}
               <div
+                data-testid="razorpay-option-card"
                 className={`rounded-xl border p-4 transition-colors ${
                   paymentMethod === 'upi' ? 'border-[#7C3AED] bg-[#F5F3FF]/50' : 'border-gray-200'
                 }`}
@@ -545,33 +1055,45 @@ export function CheckoutPage() {
                     className="mt-1 h-4 w-4 text-[#7C3AED] focus:ring-[#7C3AED]"
                   />
                   <div className="flex-1">
-                    <div className="flex items-center gap-2 font-semibold text-[#111827]">
-                      <Smartphone className="h-4 w-4 text-[#7C3AED]" aria-hidden="true" />
-                      <span>UPI / Prepaid (Format Preview)</span>
+                    <div className="flex flex-wrap items-center gap-2 font-semibold text-[#111827]">
+                      <CreditCard className="h-4 w-4 text-[#7C3AED]" aria-hidden="true" />
+                      <span>Pay Online via Razorpay</span>
+                      <span
+                        data-testid="razorpay-mode-label"
+                        className={`text-xs font-semibold ${
+                          gatewayReady ? 'text-emerald-700' : 'text-amber-700'
+                        }`}
+                      >
+                        {gatewayReady
+                          ? `${gatewayConfig?.mode === 'test' ? 'Test Mode Ready' : 'Live Mode'}`
+                          : 'Awaiting Credentials'}
+                      </span>
                     </div>
-                    <p className="mt-0.5 text-xs text-gray-600">{eligibility.upiReason}</p>
+                    <p className="mt-0.5 text-xs text-gray-600">
+                      Supports UPI, Debit Card, Credit Card, and Net Banking in INR.
+                    </p>
+
+                    {!firebaseUser && (
+                      <p className="mt-2.5 rounded-lg bg-white/90 px-3 py-2 text-xs text-gray-700">
+                        Please{' '}
+                        <button
+                          type="button"
+                          onClick={() => navigate('/account')}
+                          className="font-semibold text-[#7C3AED] underline"
+                        >
+                          sign in to your account
+                        </button>{' '}
+                        to initiate a verified online payment.
+                      </p>
+                    )}
+
+                    {!gatewayReady && gatewayConfig && (
+                      <p className="mt-2.5 rounded-lg bg-amber-50 px-3 py-2 text-xs leading-relaxed text-amber-900">
+                        {gatewayConfig.message}
+                      </p>
+                    )}
                   </div>
                 </label>
-
-                {paymentMethod === 'upi' && (
-                  <div className="mt-4 pl-7">
-                    <label htmlFor="chk-upi" className="block text-xs font-medium text-[#111827]">
-                      Enter UPI ID (format preview only — no transaction is initiated)
-                    </label>
-                    <input
-                      id="chk-upi"
-                      type="text"
-                      value={upiId}
-                      onChange={(e) => {
-                        setUpiId(e.target.value);
-                        if (upiError) setUpiError('');
-                      }}
-                      placeholder="yourname@okaxis"
-                      className="mt-1.5 w-full max-w-sm rounded-lg border border-gray-300 bg-white px-3.5 py-2 text-sm focus:border-[#7C3AED] focus:outline-none"
-                    />
-                    {upiError && <p className="mt-1 text-xs text-red-600">{upiError}</p>}
-                  </div>
-                )}
               </div>
 
               {/* COD */}
@@ -611,7 +1133,7 @@ export function CheckoutPage() {
                         }`}
                       >
                         {eligibility.codAllowed
-                          ? 'Eligible (Preview)'
+                          ? 'Eligible'
                           : `Unavailable (${passedCount}/7 passed)`}
                       </span>
                     </div>
@@ -619,7 +1141,6 @@ export function CheckoutPage() {
                   </div>
                 </label>
 
-                {/* Live 7-Point Verification Checklist */}
                 <div className="mt-4 border-t border-gray-200 pt-3.5 pl-0 sm:pl-7">
                   <p className="text-xs font-semibold text-[#111827]">
                     7-Factor COD Eligibility Check ({passedCount}/7 passed)
@@ -680,7 +1201,7 @@ export function CheckoutPage() {
             <h2 className="font-heading text-lg font-bold text-[#111827]">Order Summary</h2>
 
             <ul className="mt-4 max-h-72 space-y-3 overflow-y-auto border-b border-gray-200 pb-4">
-              {cartItems.map((item) => {
+              {validCartItems.map((item) => {
                 const p = productMap.get(item.productId);
                 if (!p) return null;
                 return (
@@ -706,12 +1227,27 @@ export function CheckoutPage() {
                   {formatInr(basePricing.subtotal)}
                 </dd>
               </div>
+              {basePricing.discountSavings > 0 && (
+                <div className="flex justify-between">
+                  <dt className="text-gray-600">Discounts / Savings</dt>
+                  <dd className="tabular-nums font-medium text-emerald-700">
+                    -{formatInr(basePricing.discountSavings)}
+                  </dd>
+                </div>
+              )}
               <div className="flex justify-between">
                 <dt className="text-gray-600">
-                  Shipping ({selectedShippingMethod?.name ?? 'Standard'})
+                  Shipping (
+                  {activeShippingEval.shipments.length > 1
+                    ? `${activeShippingEval.shipments.length} shipments`
+                    : selectedShippingMethod?.name ?? 'Standard'}
+                  )
                 </dt>
                 <dd className="tabular-nums font-medium text-[#111827]">
-                  {effectiveDeliveryCharge === 0 ? (
+                  {!activeShippingEval.allShipmentsAvailable ? (
+                    <span className="text-red-600">Unavailable</span>
+                  ) : effectiveDeliveryCharge === 0 &&
+                    activeShippingEval.shipments.some((s) => s.shippingVerified) ? (
                     <span className="text-emerald-700">Free</span>
                   ) : (
                     formatInr(effectiveDeliveryCharge)
@@ -727,7 +1263,7 @@ export function CheckoutPage() {
             </dl>
 
             <div className="mt-4 flex items-baseline justify-between">
-              <span className="font-heading text-base font-bold text-[#111827]">Estimated Total</span>
+              <span className="font-heading text-base font-bold text-[#111827]">Payable Total</span>
               <span className="tabular-nums font-heading text-2xl font-bold text-[#111827]">
                 {formatInr(grandTotal)}
               </span>
@@ -735,15 +1271,33 @@ export function CheckoutPage() {
 
             <button
               type="submit"
-              disabled={submitting}
-              className="mt-6 w-full rounded-lg bg-[#7C3AED] px-6 py-3.5 text-sm font-semibold text-white transition-colors hover:bg-[#6D28D9] disabled:opacity-60"
+              disabled={
+                submitting ||
+                cartSyncing ||
+                hasBlockingIssues ||
+                (paymentMethod === 'upi' && (!gatewayReady || !firebaseUser))
+              }
+              className="mt-6 flex w-full items-center justify-center gap-2 rounded-lg bg-[#7C3AED] px-6 py-3.5 text-sm font-semibold text-white transition-colors hover:bg-[#6D28D9] disabled:cursor-not-allowed disabled:opacity-60"
             >
-              {submitting ? 'Submitting Order…' : 'Place Order Request'}
+              {submitting && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
+              <span>
+                {processingState === 'creating_order'
+                  ? 'Validating Order & Price…'
+                  : processingState === 'awaiting_checkout'
+                    ? 'Complete Payment in Razorpay…'
+                    : processingState === 'verifying_signature'
+                      ? 'Verifying Payment Signature…'
+                      : processingState === 'submitting_cod'
+                        ? 'Submitting Order…'
+                        : paymentMethod === 'upi'
+                          ? `Pay ${formatInr(grandTotal)} via Razorpay`
+                          : 'Place COD Order Request'}
+              </span>
             </button>
             <p className="mt-2.5 text-center text-[11px] leading-relaxed text-gray-500">
-              {firebaseUser
-                ? 'Saves your order request to your SKART account for verification.'
-                : 'Sign in on Account to sync your order across devices.'}
+              {paymentMethod === 'upi'
+                ? 'Totals are recalculated and verified on the server before payment capture.'
+                : 'Cash on Delivery requests undergo server verification before fulfilment.'}
             </p>
           </div>
         </aside>

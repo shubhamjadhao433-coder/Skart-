@@ -4,6 +4,7 @@ export type AdminSection =
   | 'categories'
   | 'suppliers'
   | 'orders'
+  | 'payments'
   | 'pricing'
   | 'cod'
   | 'settings';

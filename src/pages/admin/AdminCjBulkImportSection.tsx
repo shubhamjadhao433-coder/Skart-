@@ -20,6 +20,7 @@ import {
   bulkPublishAdminProducts,
   importCjProductBundleToFirestore,
   logCjCategorySyncEvent,
+  savePricingRulesToFirestore,
   tryUploadCjImagesToStorage,
   updateProductPublicationStatus,
   updateProductSellingPrice,
@@ -226,9 +227,29 @@ export function AdminCjBulkImportSection({
     });
   }, []);
 
+  const [savingRules, setSavingRules] = useState(false);
+
   const updatePricingRules = (next: AdminPricingRulesState) => {
     setPricingRules(next);
     saveAdminPricingRules(next);
+  };
+
+  const persistPricingRulesToCloud = async (next: AdminPricingRulesState, notice?: string) => {
+    setSavingRules(true);
+    try {
+      const saved = await savePricingRulesToFirestore(next);
+      setPricingRules(saved);
+      if (notice) onNotify(notice, 'success');
+    } catch (err) {
+      onNotify(
+        err instanceof Error
+          ? err.message
+          : 'Failed to save centralized pricing rules to Firestore.',
+        'error'
+      );
+    } finally {
+      setSavingRules(false);
+    }
   };
 
   const checkpointScopeKey = browseScope === 'all_categories' ? 'all' : selectedSkartCat;
@@ -1039,6 +1060,7 @@ export function AdminCjBulkImportSection({
       }
       if (nextRules !== pricingRules) {
         updatePricingRules(nextRules);
+        await persistPricingRulesToCloud(nextRules);
       }
       await onChanged();
       setJobStatus('completed');
@@ -1606,19 +1628,35 @@ export function AdminCjBulkImportSection({
                   {pricingRules.defaultRule.minProfitMarginInr}
                 </p>
               </div>
-              <button
-                type="button"
-                disabled={
-                  !fxRateValid ||
-                  Boolean(activeJob) ||
-                  evaluatedRows.filter((r) => r.existingProd).length === 0
-                }
-                onClick={() => void handleApplyBulkPricingToImported()}
-                className="inline-flex items-center gap-1 rounded-lg bg-[#7C3AED] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#6D28D9] disabled:opacity-50"
-              >
-                <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Apply Pricing Rules (Skip Locked)</span>
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  disabled={savingRules}
+                  onClick={() =>
+                    void persistPricingRulesToCloud(
+                      pricingRules,
+                      'Saved centralized pricing rules to Firestore.'
+                    )
+                  }
+                  className="inline-flex items-center gap-1 rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-xs font-semibold text-[#111827] hover:bg-gray-50 disabled:opacity-50"
+                >
+                  <Lock className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>{savingRules ? 'Saving…' : 'Save Rules to Firestore'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    !fxRateValid ||
+                    Boolean(activeJob) ||
+                    evaluatedRows.filter((r) => r.existingProd).length === 0
+                  }
+                  onClick={() => void handleApplyBulkPricingToImported()}
+                  className="inline-flex items-center gap-1 rounded-lg bg-[#7C3AED] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#6D28D9] disabled:opacity-50"
+                >
+                  <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                  <span>Apply Pricing Rules (Skip Locked)</span>
+                </button>
+              </div>
             </div>
 
             {!fxRateValid && (
@@ -2012,20 +2050,25 @@ export function AdminCjBulkImportSection({
                                 Sell {formatInr(row.effectiveSell)}
                               </span>
                             )}
-                            {row.computedBreakdown.landedCostInr !== null && row.effectiveSell > 0 && (
-                              <span
-                                className={`font-semibold ${
-                                  row.effectiveSell - row.computedBreakdown.landedCostInr > 0
-                                    ? 'text-emerald-700'
-                                    : 'text-red-700'
-                                }`}
-                              >
-                                Profit {formatInrWithDecimals(row.effectiveSell - row.computedBreakdown.landedCostInr)}
-                                {row.computedBreakdown.grossMarginPct !== null
-                                  ? ` (${row.computedBreakdown.grossMarginPct}%)`
-                                  : ''}
-                              </span>
-                            )}
+                            {row.computedBreakdown.landedCostInr !== null &&
+                              row.effectiveSell > 0 &&
+                              (() => {
+                                const liveProfit =
+                                  Math.round(
+                                    (row.effectiveSell - row.computedBreakdown.landedCostInr) * 100
+                                  ) / 100;
+                                const liveMarginPct =
+                                  Math.round((liveProfit / row.effectiveSell) * 1000) / 10;
+                                return (
+                                  <span
+                                    className={`font-semibold ${
+                                      liveProfit > 0 ? 'text-emerald-700' : 'text-red-700'
+                                    }`}
+                                  >
+                                    Profit {formatInrWithDecimals(liveProfit)} ({liveMarginPct}%)
+                                  </span>
+                                );
+                              })()}
                           </>
                         )}
                       </div>

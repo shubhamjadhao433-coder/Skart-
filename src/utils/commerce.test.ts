@@ -21,42 +21,68 @@ test('discount percentage computes accurately and guards invalid prices', () => 
   assert.equal(getDiscountPercentage(1200, 1000), 0);
 });
 
-test('cart pricing separates delivery charge below threshold and waives above threshold', () => {
-  const mist = allProducts.find((p) => p.id === 'prd-botanical-mist')!; // ₹899
-  const cartBelow: CartItem[] = [
-    { key: buildCartItemKey(mist.id, 'Amber 100ml', '100ml'), productId: mist.id, color: 'Amber 100ml', size: '100ml', quantity: 1, addedAt: '' },
+test('cart pricing flags unknown shipping honestly instead of claiming free delivery at ₹999+', () => {
+  const mist = allProducts.find((p) => p.id === 'prd-botanical-mist')!; // ₹899 demo item (shipping unverified)
+  const cartUnverified: CartItem[] = [
+    { key: buildCartItemKey(mist.id, 'Amber 100ml', '100ml'), productId: mist.id, color: 'Amber 100ml', size: '100ml', quantity: 2, addedAt: '' },
   ];
-  const below = calculateCartPricing(cartBelow, allProducts, 'upi');
-  assert.equal(below.subtotal, 899);
-  assert.equal(below.deliveryCharge, 79);
-  assert.equal(below.amountToFreeDelivery, 100);
-  assert.equal(below.grandTotal, 978);
+  const unverifiedPricing = calculateCartPricing(cartUnverified, allProducts, 'upi');
+  assert.equal(unverifiedPricing.subtotal, 1798);
+  assert.equal(unverifiedPricing.hasUnverifiedShipping, true);
+  assert.equal(unverifiedPricing.amountToFreeDelivery, 0);
 
-  const cartAbove: CartItem[] = [
-    { ...cartBelow[0], quantity: 2 },
+  // When shipping is explicitly verified, calculateCartPricing uses the verified charge cleanly
+  const verifiedProduct = {
+    ...mist,
+    id: 'prd-verified-shipping',
+    fulfilmentSummary: {
+      ...mist.fulfilmentSummary,
+      shippingChargeInr: 79,
+      shippingChargeKnown: true,
+      freeDeliveryEligible: false,
+    },
+  };
+  const verifiedCart: CartItem[] = [
+    { key: 'verified-1', productId: verifiedProduct.id, color: 'Amber 100ml', size: '100ml', quantity: 1, addedAt: '' },
   ];
-  const above = calculateCartPricing(cartAbove, allProducts, 'upi');
-  assert.equal(above.subtotal, 1798);
-  assert.equal(above.deliveryCharge, 0);
-  assert.equal(above.amountToFreeDelivery, 0);
-  assert.equal(above.grandTotal, 1798);
+  const verifiedRes = calculateCartPricing(verifiedCart, [verifiedProduct], 'upi');
+  assert.equal(verifiedRes.subtotal, 899);
+  assert.equal(verifiedRes.hasUnverifiedShipping, false);
+  assert.equal(verifiedRes.deliveryCharge, 79);
+  assert.equal(verifiedRes.grandTotal, 978);
 });
 
-test('COD eligibility requires BOTH product flag and fulfilment partner support', () => {
-  const codItem = allProducts.find((p) => p.id === 'prd-aura-anc-headphones')!;
+test('COD eligibility fails closed for demo/unverified/cross-border suppliers and requires verified support', () => {
+  const demoItem = allProducts.find((p) => p.id === 'prd-aura-anc-headphones')!;
   const crossBorderNoCod = allProducts.find((p) => p.id === 'prd-pulse-smartwatch')!;
   const domesticProductNoCod = allProducts.find((p) => p.id === 'prd-linen-tote-jacket')!;
 
-  const eligibleCart: CartItem[] = [
-    { key: '1', productId: codItem.id, color: 'Matte Obsidian', size: 'One Size', quantity: 1, addedAt: '' },
+  // Demo reference items MUST NOT report COD eligibility
+  const demoCart: CartItem[] = [
+    { key: '1', productId: demoItem.id, color: 'Matte Obsidian', size: 'One Size', quantity: 1, addedAt: '' },
   ];
-  assert.equal(evaluateCodEligibility(eligibleCart, allProducts).eligible, true);
+  assert.equal(evaluateCodEligibility(demoCart, allProducts).eligible, false);
+
+  // A genuinely verified domestic product with BOTH flags enabled passes
+  const verifiedCodItem = {
+    ...demoItem,
+    id: 'prd-verified-cod',
+    codEligibleByProduct: true,
+    fulfilmentSummary: {
+      ...demoItem.fulfilmentSummary,
+      supportsCod: true,
+    },
+  };
+  const verifiedCart: CartItem[] = [
+    { key: 'v1', productId: verifiedCodItem.id, color: 'Matte Obsidian', size: 'One Size', quantity: 1, addedAt: '' },
+  ];
+  assert.equal(evaluateCodEligibility(verifiedCart, [verifiedCodItem]).eligible, true);
 
   const mixedPartnerCart: CartItem[] = [
-    eligibleCart[0],
+    verifiedCart[0],
     { key: '2', productId: crossBorderNoCod.id, color: 'Graphite Black', size: '45mm', quantity: 1, addedAt: '' },
   ];
-  const mixedRes = evaluateCodEligibility(mixedPartnerCart, allProducts);
+  const mixedRes = evaluateCodEligibility(mixedPartnerCart, [verifiedCodItem, crossBorderNoCod]);
   assert.equal(mixedRes.eligible, false);
   assert.equal(mixedRes.ineligibleItems.length, 1);
   assert.equal(mixedRes.ineligibleItems[0].productId, crossBorderNoCod.id);
@@ -77,7 +103,7 @@ test('product filtering and sorting handle search, category, price range, and ra
     minPrice: null,
     maxPrice: 4000,
     minRating: 4.5,
-    codOnly: true,
+    codOnly: false,
     inStockOnly: true,
     sortBy: 'price-asc',
   };

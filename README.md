@@ -5,191 +5,192 @@
 [![Vite](https://img.shields.io/badge/Vite-8-646cff.svg)](https://vitejs.dev/)
 [![Tailwind CSS](https://img.shields.io/badge/Tailwind_CSS-4-38bdf8.svg)](https://tailwindcss.com/)
 [![Firebase](https://img.shields.io/badge/Firebase-Firestore_%26_Auth-ffca28.svg)](https://firebase.google.com/)
-[![Tests](https://img.shields.io/badge/Tests-111_passing-success.svg)](#testing)
+[![Razorpay](https://img.shields.io/badge/Razorpay-Standard_Checkout-072654.svg)](https://razorpay.com/docs/payments/payment-gateway/web-integration/standard/)
+[![Tests](https://img.shields.io/badge/Tests-170_passing-success.svg)](#testing)
 
-**SKART** is a full-featured, multi-category e-commerce storefront and enterprise dropshipping platform. It combines a consumer-facing shopping experience across seven departments with an administrative management suite powered by official CJdropshipping API V2.0 integration, dynamic rule-based pricing, centralized USD-to-INR currency conversion, and Cash on Delivery (COD) eligibility verification.
+**SKART** is a production-oriented, multi-supplier e-commerce storefront and administrative platform built with React 19, TypeScript, Express, Firebase (Firestore, Auth, Storage), Razorpay Standard Checkout, and CJdropshipping API V2.0. It enforces server-authoritative pricing and shipping calculations, India-wide 6-digit PIN delivery checks, strict Cash on Delivery (COD) gating, and role-based admin controls.
 
 ---
 
-## 🌟 Key Highlights
+## Key Capabilities
 
-### 🛍️ Customer Storefront
-- **7 Curated Departments**: Electronics, Fashion, Shoes, Beauty, Home & Kitchen, Toys, and Lifestyle.
-- **Transparent INR Pricing**: All customer-facing prices are strictly displayed in Indian Rupees (`₹`), with zero supplier cost leakage or USD currency confusion.
-- **Honest COD Verification**: Cash on Delivery availability is evaluated against both item-level criteria and logistics partner capability.
-- **Deliverability & Location Check**: Pincode-based delivery estimates and free shipping thresholds (standard ₹79 delivery fee waived for orders over ₹999).
-- **Cart & Wishlist**: Persistent cart state, item counters, stock checking, and seamless checkout flow with address validation.
-- **Order Tracking**: Dedicated track order interface with status lifecycles (`PLACED`, `PROCESSING`, `SHIPPED`, `OUT_FOR_DELIVERY`, `DELIVERED`).
+### Customer Storefront & Checkout
+- **7 Curated Departments & Scalable Catalogue**: Cursor-based Firestore pagination with duplicate-ID prevention, category/search filters, and deterministic sorting across Electronics, Fashion, Shoes, Beauty, Home & Kitchen, Toys, and Lifestyle.
+- **Canonical Product Identity & Stale Cart Recovery**: Enforces Firestore `doc.id` consistency across frontend cart storage, catalogue reads, and backend validation. Unavailable, draft, or deleted cart items are isolated with clear customer removal actions without dropping valid items or fabricating fallback products.
+- **Transparent INR (`₹`) Pricing**: All customer-facing prices are rendered in Indian Rupees (`₹`), keeping supplier USD costs, margins, and FX internals isolated to Admin tools.
+- **India-Wide 6-Digit PIN Serviceability**: Real-time 6-digit Indian PIN code validation (`/^[1-8]\d{5}$/`) across the Header, Product Detail, Cart, and Checkout views with Pan-India zone mapping, blocked-zone/PIN handling, and clear failure states.
+- **Multi-Supplier & Mixed-Cart Shipping Splits**:
+  - **CJdropshipping (Cross-Border)**: Strictly prepaid-only using real verified quotes or explicitly admin-configured rates; never falsely advertises free shipping or COD.
+  - **Verified Domestic Suppliers**: Supports configurable shipping thresholds and a 7-factor Cash on Delivery eligibility check (product, supplier verification, category, PIN capability, order value bounds, and live COD rules).
+  - **Mixed-Supplier Carts**: Splits items into distinct supplier shipments with per-supplier shipping charges, separate estimated delivery windows, and automatic prepaid-only enforcement when cross-border or non-COD items are present.
+- **Razorpay Standard Checkout (`checkout.js`)**:
+  - Server-side order pricing and payment order creation via `POST /api/payments/create-order` (`POST /api/shipping/quote` for live quote previews).
+  - Cryptographic HMAC SHA-256 verification on both `POST /api/payments/verify` and `POST /api/payments/webhook`.
+  - Deterministic idempotency keys, duplicate callback/webhook protection, payment failure recovery that keeps the customer's cart intact for retries, and strict prevention of automatic supplier dispatch before verified payment capture.
 
-### ⚙️ Admin Operations & Supplier Management
-- **Verified Admin Security**: Protected by Firebase Authentication and Firestore role validation (`/admins/{uid}`).
-- **CJdropshipping V2.0 Integration**:
-  - Secure server-side credential isolation (`CJ_API_KEY` stored exclusively in server environment; never exposed to browsers).
-  - Rate-limit enforcement (QPS=1, token auto-refresh, and multi-tier response caching).
-  - **Live Diagnostics & Safe Discovery Test**: Read-only diagnostic tool that inspects live CJ connection and fetches up to 5 real CJ products without importing or publishing.
+### Admin Operations & Supplier Management
+- **Verified Admin RBAC**: Protected by Firebase Authentication and Firestore `/admins/{uid}` rules.
+- **CJdropshipping API V2.0 Integration**:
+  - Server-side credential isolation inside `server.ts`, QPS rate-limiting, token auto-refresh, and non-destructive live discovery diagnostics.
+  - Single-click and bulk category import with duplicate detection, SSRF-safe CDN image proxying to Firebase Storage, and explicit per-variant Active/Inactive controls preserving CJ variant IDs and SKUs.
 - **Centralized USD → INR Currency Conversion**:
-  - Configurable exchange rate stored with update timestamps.
-  - Fail-closed safeguards that block automated pricing if exchange rates are missing or invalid.
-  - Full 7-metric landed cost breakdown:
-    1. Supplier Cost (USD)
-    2. Converted Supplier Cost (INR)
-    3. Shipping Cost (INR)
-    4. Other Costs / Buffer (INR)
-    5. Total Landed Cost (INR)
-    6. Selling Price (INR)
-    7. Estimated Gross Profit (INR)
-- **One-Click & Bulk Product Importer**:
-  - Single-click import from live CJ listings.
-  - Bulk category importing with duplicate detection (external product ID + supplier ID).
-  - SSRF-safe image proxy that downloads supplier CDN images into Firebase Storage without exposing external networks.
-- **Bulk Product Publishing**:
-  - Select-all and category-level bulk publishing.
-  - Comprehensive pre-flight readiness checks (valid name, valid category, selling price > ₹0, product images, active variants).
-  - Non-silent blocked product reporting with exact failure reasons.
-  - Strict preservation of manual price locks and custom overrides.
+  - Configurable exchange rate stored with last-updated timestamps; blocks automated pricing and variant repricing fail-closed if rates are missing or invalid.
+  - Full 7-metric landed cost breakdown in Admin views (Supplier USD, Converted INR, Shipping INR, Other Costs INR, Total Landed Cost INR, Selling Price INR, Estimated Gross Profit INR) while strictly preserving manual price locks.
+- **Shipping Zone & Supplier Override Controls**: Configure Pan-India Post zones (`1`–`8`), blocked states/PINs, domestic vs. cross-border shipping defaults, delivery windows, and supplier-level shipping overrides in Admin COD & Shipping settings while keeping CJ/demo COD permanently locked off.
 
 ---
 
-## 🛠️ Architecture & Tech Stack
+## Architecture & Tech Stack
 
 | Layer | Technology |
 |---|---|
-| **Frontend Framework** | [React 19](https://react.dev/) + [TypeScript](https://www.typescriptlang.org/) |
-| **Build Tool & Bundler** | [Vite 8](https://vitejs.dev/) with `@tailwindcss/vite` |
-| **Styling** | [Tailwind CSS v4](https://tailwindcss.com/) with design system color tokens |
+| **Frontend** | [React 19](https://react.dev/) + [TypeScript](https://www.typescriptlang.org/) |
+| **Build Tool** | [Vite 8](https://vitejs.dev/) with `@tailwindcss/vite` |
+| **Styling** | [Tailwind CSS v4](https://tailwindcss.com/) |
 | **Icons** | [Lucide React](https://lucide.dev/) |
-| **Backend & API** | [Express](https://expressjs.com/) on Node.js ESM |
-| **Database & Auth** | [Google Cloud Firestore](https://firebase.google.com/docs/firestore) & [Firebase Authentication](https://firebase.google.com/docs/auth) |
-| **File Storage** | [Firebase Storage](https://firebase.google.com/docs/storage) |
+| **Backend Server** | [Express](https://expressjs.com/) on Node.js ESM (`server.ts`) |
+| **Database & Auth** | [Cloud Firestore](https://firebase.google.com/docs/firestore) & [Firebase Authentication](https://firebase.google.com/docs/auth) |
+| **Media Storage** | [Firebase Storage](https://firebase.google.com/docs/storage) |
+| **Payments** | [Razorpay Standard Checkout](https://razorpay.com/) + HMAC SHA-256 verification |
 | **Supplier Integration** | CJdropshipping Open Platform API V2.0 |
-| **Testing** | Node.js native test runner (`node:test`) + [Playwright](https://playwright.dev/) |
+| **Testing** | Node.js native test runner (`node:test` via `tsx`) + TypeScript (`tsc`) |
 
 ---
 
-## 📂 Project Structure
+## Project Structure
 
 ```text
 ├── src/
-│   ├── assets/                 # High-resolution optimized product & category imagery
-│   ├── components/             # Reusable UI components (Header, Footer, ProductCard, etc.)
-│   ├── context/                # StoreContext (cart, wishlist, location, currency state)
-│   ├── data/                   # Initial taxonomy categories, shipping policies, locations
-│   ├── lib/                    # Firebase client initialization & Firestore helpers
-│   ├── pages/                  # Customer storefront pages:
-│   │   ├── HomePage.tsx        # Curated hero, highlights, category grid, trending
-│   │   ├── ProductListingPage.tsx # Filtering, sorting, category navigation
-│   │   ├── ProductDetailPage.tsx  # Image gallery, variants, COD checker, specs
-│   │   ├── CartPage.tsx        # Cart management, delivery threshold indicator
-│   │   ├── CheckoutPage.tsx    # Address collection, payment mode, order placement
-│   │   ├── AccountPage.tsx     # User profile, past orders
-│   │   ├── TrackOrderPage.tsx  # Public order tracking by tracking code
-│   │   └── admin/              # Protected Admin Pages:
-│   │       ├── AdminPage.tsx   # Admin dashboard shell & navigation tabs
-│   │       ├── AdminOverview.tsx # Metrics, revenue, pending orders, stock alerts
-│   │       ├── AdminProducts.tsx # Product catalog, pricing, bulk publish workflow
-│   │       ├── AdminCjPanel.tsx  # CJ listing browser & single-click import
-│   │       ├── AdminCjBulkImportSection.tsx # Bulk category importer & queue
-│   │       ├── AdminPricing.tsx # Centralized FX rate & markup formula rules
-│   │       ├── AdminSuppliers.tsx # Supplier adapters, live status, diagnostic tests
-│   │       ├── AdminOrders.tsx  # Order fulfillment status transitions
-│   │       └── AdminSettings.tsx # Store policies, contact info, free shipping threshold
-│   ├── services/               # Business logic & data access services:
-│   │   ├── currencyConversionService.ts # USD→INR conversion & 7-metric landed cost breakdown
-│   │   ├── catalogService.ts   # Firestore product read/write operations
-│   │   ├── orderService.ts     # Order placement and lifecycle tracking
-│   │   ├── storageService.ts   # Firebase storage image upload helper
-│   │   └── suppliers/          # Multi-supplier integration engine:
-│   │       ├── adapterRegistry.ts       # Supplier adapter registry
-│   │       ├── cjDropshippingClient.ts  # CJ API V2.0 client & rate limiter
-│   │       ├── cjProductImport.ts       # One-click import parser & image validator
-│   │       ├── cjBulkImport.ts          # Bulk import queue & pagination manager
-│   │       └── cjDiagnostics.ts         # Diagnostic test & live API feature flag solver
-│   ├── types/                  # TypeScript interfaces (Product, Order, Supplier, Admin)
-│   └── utils/                  # Pure utility modules (pricingRules, commerce, bulkPublishing)
-├── server.ts                   # Express server, CJdropshipping proxy endpoints, Vite middleware
-├── firebase-applet-config.json # Firebase project identifiers & client configuration
-├── firestore.rules             # Cloud Firestore security rules
-├── vite.config.ts              # Vite 8 config with Tailwind v4 & ESM directory aliases
-├── metadata.json               # AI Studio project metadata & permissions
-└── package.json                # Project dependencies and operational scripts
+│   ├── components/                     # Reusable UI (Header, Footer, ProductCard, RazorpayCheckoutModal)
+│   ├── context/                        # StoreContext (cart hydration, PIN serviceability, live config, checkout state)
+│   ├── data/                           # Department taxonomy, default shipping & COD rule baselines
+│   ├── lib/                            # Firebase client initialization & Firestore helpers
+│   ├── pages/                          # Customer storefront pages:
+│   │   ├── HomePage.tsx                # Storefront hero, department grid, highlights
+│   │   ├── ProductListingPage.tsx      # Cursor-paginated catalogue, search, filters, sort
+│   │   ├── ProductDetailPage.tsx       # Variants, PIN checker, supplier delivery estimate, COD status
+│   │   ├── CartPage.tsx                # Stale item isolation banner, PIN & shipment preview
+│   │   ├── CheckoutPage.tsx            # India PIN validation, split-shipment breakdown, Razorpay/COD checkout
+│   │   ├── AccountPage.tsx             # Customer profile & confirmed order history
+│   │   ├── TrackOrderPage.tsx          # Public order status tracking
+│   │   └── admin/                      # Protected Admin Dashboard:
+│   │       ├── AdminPage.tsx           # Admin shell & navigation tabs
+│   │       ├── AdminOverview.tsx       # Revenue, orders, and stock metrics
+│   │       ├── AdminProducts.tsx       # Catalogue CRUD, variant activation toggles, bulk publish
+│   │       ├── AdminCjPanel.tsx        # Single-product CJ discovery & import
+│   │       ├── AdminCjBulkImportSection.tsx # Bulk CJ category importer & checkpoints
+│   │       ├── AdminPricing.tsx        # Exchange rate configuration & pricing rules
+│   │       ├── AdminSuppliers.tsx      # Supplier partners, verification badges, diagnostics
+│   │       ├── AdminCod.tsx            # COD verification rules, Pan-India shipping zones & overrides
+│   │       ├── AdminOrders.tsx         # Order lifecycle & fulfilment controls
+│   │       └── AdminSettings.tsx       # Store settings & policies
+│   ├── services/
+│   │   ├── payment/
+│   │   │   ├── razorpayCore.ts         # Server pricing, shipment totals, HMAC verification, ledger idempotency
+│   │   │   ├── razorpayClient.ts       # Browser Standard Checkout loader, quotes & verification client
+│   │   │   └── paymentEligibilityEngine.ts # 7-factor COD & prepaid gating
+│   │   ├── shipping/
+│   │   │   └── shippingEngine.ts       # 6-digit Indian PIN parser, zone rules, split-shipment calculator
+│   │   ├── suppliers/
+│   │   │   ├── adapterRegistry.ts      # Multi-supplier adapter routing
+│   │   │   ├── cjDropshippingClient.ts # CJ V2.0 client & rate limiter
+│   │   │   ├── cjProductImport.ts      # Product/variant normalization & visibility gates
+│   │   │   ├── cjBulkImport.ts         # Bulk pagination queue
+│   │   │   ├── cjDiagnostics.ts        # Live connection diagnostics
+│   │   │   ├── supplierAssignment.ts   # Supplier linking & reassignment safeguards
+│   │   │   ├── supplierEligibility.ts  # Verified vs. demo vs. CJ classification
+│   │   │   └── variantActivation.ts    # Active/inactive variant state & validation
+│   │   ├── currencyConversionService.ts # USD→INR conversion & 7-metric landed cost calculations
+│   │   ├── firestoreCatalogService.ts  # Cursor pagination, canonical ID reads, live config reads
+│   │   ├── adminService.ts             # Firestore admin mutations & strict sanitization
+│   │   ├── orderService.ts             # Order creation & state transitions
+│   │   └── storageService.ts           # Firebase Storage helpers
+│   ├── types/                          # Shared TypeScript interfaces
+│   └── utils/                          # Pure helpers (cartValidation, pricingRules, commerce, catalogPagination)
+├── server.ts                           # Express server, Razorpay/shipping/CJ APIs, Vite middleware
+├── firestore.rules                     # Cloud Firestore security rules
+├── firebase-blueprint.json             # Data schema reference
+├── .env.example                        # Environment variable template (no secrets)
+└── package.json                        # Scripts & dependencies
 ```
 
 ---
 
-## 🚀 Getting Started
+## Environment Configuration
+
+SKART keeps all third-party API secrets strictly server-side inside `server.ts`. Never prefix secrets with `VITE_` or commit `.env` files.
+
+1. Copy `.env.example` to `.env`:
+   ```bash
+   cp .env.example .env
+   ```
+2. Configure the relevant server-side variables in your deployment secret manager or local `.env`:
+   - **Runtime**: `APP_URL`, `GEMINI_API_KEY` (optional, if AI helpers are enabled)
+   - **Razorpay Payment Gateway (Server-Side Only)**:
+     - `RAZORPAY_KEY_ID` (Test Mode key ID used to create orders and initialize Standard Checkout)
+     - `RAZORPAY_KEY_SECRET` (Test Mode secret for Basic Auth API calls & HMAC SHA-256 signature checks)
+     - `RAZORPAY_WEBHOOK_SECRET` (Webhook secret for validating `X-Razorpay-Signature` payloads at `/api/payments/webhook`)
+     - `RAZORPAY_MODE=test`
+     - `ENABLE_LIVE_REFUNDS=false`
+   - **CJdropshipping (Optional, Server-Side Only)**:
+     - `CJ_API_EMAIL`, `CJ_API_KEY`, `CJ_WEBHOOK_SECRET`, `ENABLE_CJ_LIVE_PRODUCT_APIS`
+   - **Additional Supplier Adapters (Optional, Server-Side Only)**:
+     - `INDIAN_SUPPLIER_API_KEY`, `INDIAN_SUPPLIER_WEBHOOK_SECRET`, `BRAND_PARTNER_API_TOKEN`
+
+---
+
+## Getting Started
 
 ### Prerequisites
 - **Node.js**: `v20.x` or higher
 - **npm**: `v10.x` or higher
 
-### 1. Installation
-Clone the repository and install dependencies:
+### 1. Install Dependencies
 ```bash
 npm install
 ```
 
-### 2. Environment Configuration
-Copy `.env.example` to `.env` (or configure your environment variables):
-```bash
-cp .env.example .env
-```
-
-Key environment variables:
-```ini
-# Optional CJdropshipping Supplier Credentials (Server-Side Only)
-CJ_API_KEY="your-cj-open-platform-api-key"
-ENABLE_CJ_LIVE_PRODUCT_APIS=true
-
-# Application Port
-PORT=3000
-```
-> **Security Note**: Never expose `CJ_API_KEY` to client-side code. All upstream CJdropshipping requests are proxied securely through `server.ts`.
-
-### 3. Development Server
-Start the development server:
+### 2. Run Development Server
 ```bash
 npm run dev
 ```
 Open [http://localhost:3000](http://localhost:3000) in your browser.
 
-### 4. Production Build
-Compile TypeScript and build the optimized production client:
+### 3. Type Check, Lint & Production Build
 ```bash
+npx tsc --noEmit
+npm run lint
 npm run build
 npm start
 ```
 
 ---
 
-## 🧪 Testing
+## Testing
 
-SKART maintains an automated test suite verifying core business logic, supplier integrations, currency conversions, and bulk operations without requiring external network dependencies.
+SKART includes **170 automated unit tests across 18 test files** covering cart integrity, India-wide PIN serviceability, multi-supplier shipping splits, Razorpay HMAC & idempotency verification, USD-to-INR conversion, CJ variant activation, and bulk publishing:
 
-Run all unit test suites:
 ```bash
-npx --yes tsx --test src/services/*.test.ts src/services/suppliers/*.test.ts src/utils/*.test.ts
+npx --yes tsx --test src/services/*.test.ts src/services/payment/*.test.ts src/services/suppliers/*.test.ts src/utils/*.test.ts
 ```
 
-### Test Coverage Highlights
-- **111 automated tests across 7 test suites**:
-  - `currencyConversionService.test.ts`: USD→INR conversion math, fail-closed invalid FX handling, 7-metric landed cost breakdown.
-  - `pricingRules.test.ts`: Profit margins, minimum margin floors, manual price locks preservation.
-  - `cjProductImport.test.ts`: Product normalization, variant deduplication, draft safety, SSRF image proxy allowlist.
-  - `cjBulkImport.test.ts`: Concurrency limits, checkpoint recovery, multi-batch pagination for 23,000+ catalogues.
-  - `bulkProductPublishing.test.ts`: Chunked Firestore batch writes, publication readiness gates, blocked item audit.
-  - `cjDiagnostics.test.ts`: Feature flag resolution, 5-state diagnostic badge formatting, safe 5-product limit check.
-  - `phase4MultiSupplier.test.ts`: Multi-supplier priority routing, cart splitting, inventory synchronization.
+Key suites include:
+- `src/services/checkoutAndShippingAudit.test.ts`: End-to-end 14-scenario verification of canonical product IDs, stale cart recovery (`prd-stride-knit-runner`), India-wide PIN validation, blocked zones, mixed-supplier split shipments, tampered-total rejection, Razorpay signature/webhook idempotency, and CJ dispatch safety.
+- `src/services/payment/razorpay.test.ts`: Order creation bounds, HMAC SHA-256 signatures, webhook event parsing, and ledger reconciliation.
+- `src/services/currencyConversionService.test.ts` & `src/utils/pricingRules.test.ts`: Exchange-rate fail-closed guards, 7-metric landed cost calculations, and manual price lock preservation.
+- `src/services/suppliers/variantActivation.test.ts`, `supplierAssignment.test.ts`, & `supplierEligibility.test.ts`: Variant activation gates, CJ supplier assignment integrity, and strict COD separation.
+- `src/utils/catalogPagination.test.ts` & `bulkProductPublishing.test.ts`: Duplicate-free cursor pagination and chunked publishing readiness checks.
 
 ---
 
-## 🔒 Security & Privacy
+## Security & Privacy
 
-1. **Role-Based Access Control (RBAC)**: All administrative routes and API endpoints verify the caller's Firebase ID token and match against `/admins/{uid}` in Firestore.
-2. **SSRF-Safe Image Ingestion**: Supplier image proxy strictly enforces an HTTPS allowlist limited to verified CJdropshipping CDN hosts (`cjdropshipping.com`, `aliyun.com`), rejecting private network / loopback IPs.
-3. **Data Isolation**: Supplier pricing and margins are strictly stripped from all public customer endpoints and storefront views.
-4. **Idempotent Operations**: Batch import and order routing use deterministic keys to prevent duplicate records or double-charges.
+1. **Zero Secret Exposure**: Payment gateway and supplier API keys remain exclusively on the Express backend (`server.ts`) and are never returned in client responses or bundled into Vite assets.
+2. **Server-Authoritative Checkout**: Product prices, quantities, per-supplier shipping charges, and order totals are recomputed directly from Firestore product records and admin shipping rules on the server before calling Razorpay.
+3. **Cryptographic Payment Verification**: Both Checkout callbacks and asynchronous webhooks verify HMAC SHA-256 signatures using constant-time comparison before capturing payment.
+4. **Role-Based Admin Rules**: Administrative collections (`/settings/*`, `/suppliers/*`, `/admins/*`) are guarded by Firestore rules and server token checks.
 
 ---
 
-## 📄 License
+## License
 Private and confidential. Built for SKART E-Commerce Platform. All rights reserved.

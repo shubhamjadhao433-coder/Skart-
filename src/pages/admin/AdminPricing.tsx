@@ -10,6 +10,7 @@ import {
   Unlock,
 } from 'lucide-react';
 import {
+  savePricingRulesToFirestore,
   updateProductSellingPrice,
   updateSupplierProductCost,
 } from '../../services/adminService';
@@ -29,12 +30,10 @@ import type {
 import { formatInr } from '../../utils/commerce';
 import {
   calculateRuleBasedPrice,
+  createDefaultAdminPricingRules,
   isProductManualPriceLocked,
-  loadAdminPricingRules,
   lockProductManualPrice,
-  resetAdminPricingRules,
   resolveEffectiveCategoryRule,
-  saveAdminPricingRules,
   subscribeAdminPricingRules,
   unlockProductManualPrice,
   type AdminPricingRulesState,
@@ -46,6 +45,8 @@ import {
 interface AdminPricingProps {
   products: AdminProductRecord[];
   supplierProducts: AdminSupplierProductRecord[];
+  pricingRules: AdminPricingRulesState;
+  pricingRulesExists: boolean;
   onChanged: () => Promise<void>;
   onNotify: (msg: string, tone?: 'success' | 'error' | 'info') => void;
 }
@@ -53,6 +54,8 @@ interface AdminPricingProps {
 export function AdminPricing({
   products,
   supplierProducts,
+  pricingRules,
+  pricingRulesExists,
   onChanged,
   onNotify,
 }: AdminPricingProps) {
@@ -61,13 +64,17 @@ export function AdminPricing({
     [supplierProducts]
   );
 
-  const [rules, setRules] = useState<AdminPricingRulesState>(() => loadAdminPricingRules());
+  const [rules, setRules] = useState<AdminPricingRulesState>(pricingRules);
   const [fxInput, setFxInput] = useState<string>(() =>
-    isValidExchangeRate(rules.usdToInrRate) ? String(rules.usdToInrRate) : ''
+    isValidExchangeRate(pricingRules.usdToInrRate) ? String(pricingRules.usdToInrRate) : ''
   );
   const [selectedCatRuleId, setSelectedCatRuleId] = useState<string>('electronics');
+  const [rulesDirty, setRulesDirty] = useState(false);
+  const [savingRules, setSavingRules] = useState(false);
+  const [rulesError, setRulesError] = useState('');
   const [rulesSavedNotice, setRulesSavedNotice] = useState('');
   const [applyingBulkRules, setApplyingBulkRules] = useState(false);
+  const [onlyUnpriced, setOnlyUnpriced] = useState(true);
 
   const [drafts, setDrafts] = useState<
     Record<string, { sell: string; compare: string; cost: string }>
@@ -76,21 +83,54 @@ export function AdminPricing({
   const [savedId, setSavedId] = useState<string | null>(null);
 
   useEffect(() => {
+    setRules(pricingRules);
+    setFxInput(isValidExchangeRate(pricingRules.usdToInrRate) ? String(pricingRules.usdToInrRate) : '');
+    setRulesDirty(false);
+  }, [pricingRules]);
+
+  useEffect(() => {
     return subscribeAdminPricingRules((updated) => {
-      setRules(updated);
-      setFxInput(isValidExchangeRate(updated.usdToInrRate) ? String(updated.usdToInrRate) : '');
+      if (!rulesDirty) {
+        setRules(updated);
+        setFxInput(isValidExchangeRate(updated.usdToInrRate) ? String(updated.usdToInrRate) : '');
+      }
     });
-  }, []);
+  }, [rulesDirty]);
 
   const fxRateValid = isValidExchangeRate(rules.usdToInrRate);
   const activeCategoryOverride = rules.categoryRules[selectedCatRuleId] ?? {};
 
-  const updateRulesState = (next: AdminPricingRulesState, notice?: string) => {
+  const stageRulesDraft = (next: AdminPricingRulesState) => {
     setRules(next);
-    saveAdminPricingRules(next);
-    if (notice) {
+    setRulesDirty(true);
+    setRulesError('');
+  };
+
+  const persistRulesToFirestore = async (
+    next: AdminPricingRulesState,
+    notice: string
+  ): Promise<boolean> => {
+    setSavingRules(true);
+    setRulesError('');
+    try {
+      const saved = await savePricingRulesToFirestore(next);
+      setRules(saved);
+      setFxInput(isValidExchangeRate(saved.usdToInrRate) ? String(saved.usdToInrRate) : '');
+      setRulesDirty(false);
       setRulesSavedNotice(notice);
-      setTimeout(() => setRulesSavedNotice((c) => (c === notice ? '' : c)), 3000);
+      setTimeout(() => setRulesSavedNotice((c) => (c === notice ? '' : c)), 3500);
+      onNotify(notice, 'success');
+      return true;
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Unable to save pricing rules to Firestore. Check admin permissions.';
+      setRulesError(msg);
+      onNotify(msg, 'error');
+      return false;
+    } finally {
+      setSavingRules(false);
     }
   };
 
@@ -105,7 +145,7 @@ export function AdminPricing({
         [key]: value,
       },
     };
-    updateRulesState(next);
+    stageRulesDraft(next);
   };
 
   const handleCategoryOverrideChange = <K extends keyof MarkupRuleConfig>(
@@ -127,7 +167,7 @@ export function AdminPricing({
     } else {
       nextCategoryRules[selectedCatRuleId] = current;
     }
-    updateRulesState({
+    stageRulesDraft({
       ...rules,
       categoryRules: nextCategoryRules,
     });
@@ -154,16 +194,16 @@ export function AdminPricing({
     }));
   };
 
-  const handleToggleLock = (p: AdminProductRecord) => {
+  const handleToggleLock = async (p: AdminProductRecord) => {
     const currentlyLocked = isProductManualPriceLocked(p.productId, rules);
     const next = currentlyLocked
       ? unlockProductManualPrice(rules, p.productId)
       : lockProductManualPrice(rules, p.productId, p.sellingPrice, p.compareAtPrice);
-    updateRulesState(
+    await persistRulesToFirestore(
       next,
       currentlyLocked
         ? `Unlocked "${p.name}" for automatic pricing rules.`
-        : `Locked manual selling price for "${p.name}".`
+        : `Locked manual selling price for "${p.name}" in Firestore.`
     );
   };
 
@@ -188,12 +228,17 @@ export function AdminPricing({
       }
       // Manual row saves automatically protect against future supplier cost overwrites
       const nextRules = lockProductManualPrice(rules, p.productId, sell, cleanCompare);
-      updateRulesState(nextRules);
+      const lockSaved = await persistRulesToFirestore(
+        nextRules,
+        `Pricing saved & manually locked in Firestore for ${p.name}`
+      );
+      if (!lockSaved) {
+        return;
+      }
 
       await onChanged();
       setSavedId(p.productId);
       setTimeout(() => setSavedId((curr) => (curr === p.productId ? null : curr)), 2000);
-      onNotify(`Pricing saved & manually locked for ${p.name}`, 'success');
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'Unable to save pricing.', 'error');
     } finally {
@@ -224,15 +269,27 @@ export function AdminPricing({
     () =>
       fxRateValid
         ? rowComputations.filter(
-            (item) => !item.locked && item.calc.valid && item.calc.sellingPrice > 0
+            (item) =>
+              !item.locked &&
+              item.calc.valid &&
+              item.calc.sellingPrice > 0 &&
+              (!onlyUnpriced || item.product.sellingPrice <= 0)
           )
         : [],
-    [rowComputations, fxRateValid]
+    [rowComputations, fxRateValid, onlyUnpriced]
   );
 
   const lockedCount = useMemo(
     () => rowComputations.filter((item) => item.locked).length,
     [rowComputations]
+  );
+
+  const existingPricedSkippedCount = useMemo(
+    () =>
+      onlyUnpriced
+        ? rowComputations.filter((item) => !item.locked && item.product.sellingPrice > 0).length
+        : 0,
+    [rowComputations, onlyUnpriced]
   );
 
   const handleApplyRulesToUnlocked = async () => {
@@ -246,7 +303,9 @@ export function AdminPricing({
     }
     if (unlockedApplyCandidates.length === 0) {
       onNotify(
-        'No unlocked products with valid supplier costs were eligible for rule pricing.',
+        onlyUnpriced
+          ? 'No unpriced (₹0) unlocked products with valid supplier costs were eligible. Existing prices were preserved.'
+          : 'No unlocked products with valid supplier costs were eligible for rule pricing.',
         'info'
       );
       return;
@@ -265,7 +324,9 @@ export function AdminPricing({
       }
       await onChanged();
       onNotify(
-        `Applied pricing rules to ${updatedCount} product(s). Preserved ${lockedCount} manually locked price(s).`,
+        onlyUnpriced
+          ? `Applied pricing rules to ${updatedCount} unpriced product(s). Preserved ${lockedCount} locked and ${existingPricedSkippedCount} existing price(s).`
+          : `Applied pricing rules to ${updatedCount} product(s). Preserved ${lockedCount} manually locked price(s).`,
         'success'
       );
     } catch (err) {
@@ -307,16 +368,46 @@ export function AdminPricing({
               </span>{' '}
               — shipping is never assumed free unless explicitly verified.
             </p>
+            <p className="mt-1 text-[11px] text-[#4C1D95]">
+              Centralized Firestore Settings (Admin-only ·{' '}
+              {pricingRulesExists ? 'Synced from /settings/pricing_rules' : 'Not yet saved in Firestore'}
+              {rulesDirty ? ' · Unsaved changes' : ''})
+            </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            <label className="inline-flex items-center gap-1.5 rounded-lg border border-gray-200 bg-[#F9FAFB] px-2.5 py-1.5 text-[11px] font-medium text-gray-700">
+              <input
+                type="checkbox"
+                checked={onlyUnpriced}
+                onChange={(e) => setOnlyUnpriced(e.target.checked)}
+                className="h-3.5 w-3.5 accent-[#7C3AED]"
+              />
+              <span>Preserve existing prices (&gt; ₹0)</span>
+            </label>
             <button
               type="button"
+              data-testid="save-pricing-rules-btn"
+              disabled={savingRules}
+              onClick={() =>
+                void persistRulesToFirestore(rules, 'Saved centralized pricing rules to Firestore.')
+              }
+              className="inline-flex items-center gap-1 rounded-lg bg-[#111827] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#7C3AED] disabled:opacity-50"
+            >
+              <Save className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{savingRules ? 'Saving Rules…' : rulesDirty ? 'Save Rules*' : 'Save Rules'}</span>
+            </button>
+            <button
+              type="button"
+              disabled={savingRules}
               onClick={() => {
-                const next = resetAdminPricingRules();
-                setFxInput(String(next.usdToInrRate));
-                updateRulesState(next, 'Reset pricing rules to defaults.');
+                const next = createDefaultAdminPricingRules('');
+                setFxInput('');
+                void persistRulesToFirestore(
+                  next,
+                  'Reset pricing rules to unconfigured defaults (FX rate cleared).'
+                );
               }}
-              className="inline-flex items-center gap-1 rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-xs font-semibold text-gray-700 hover:bg-gray-50"
+              className="inline-flex items-center gap-1 rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-xs font-semibold text-gray-700 hover:bg-gray-50 disabled:opacity-50"
             >
               <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
               <span>Reset Rules</span>
@@ -333,11 +424,22 @@ export function AdminPricing({
                   ? 'Configure FX Rate First'
                   : applyingBulkRules
                     ? 'Applying…'
-                    : `Apply Rules to ${unlockedApplyCandidates.length} Unlocked`}
+                    : onlyUnpriced
+                      ? `Apply to ${unlockedApplyCandidates.length} Unpriced`
+                      : `Apply Rules to ${unlockedApplyCandidates.length} Unlocked`}
               </span>
             </button>
           </div>
         </div>
+
+        {rulesError && (
+          <div
+            role="alert"
+            className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-xs font-medium text-red-800"
+          >
+            {rulesError}
+          </div>
+        )}
 
         {!fxRateValid && (
           <div
@@ -375,16 +477,16 @@ export function AdminPricing({
                   setFxInput(raw);
                   const parsed = parseExchangeRateInput(raw);
                   if (parsed !== null) {
-                    updateRulesState({
+                    stageRulesDraft({
                       ...rules,
                       usdToInrRate: parsed,
                       exchangeRateUpdatedAtIso: new Date().toISOString(),
                     });
                   } else {
-                    updateRulesState({
+                    stageRulesDraft({
                       ...rules,
                       usdToInrRate: 0,
-                      exchangeRateUpdatedAtIso: new Date().toISOString(),
+                      exchangeRateUpdatedAtIso: rules.exchangeRateUpdatedAtIso,
                     });
                   }
                 }}
@@ -887,9 +989,10 @@ export function AdminPricing({
                         <div className="inline-flex items-center gap-1.5">
                           <button
                             type="button"
-                            onClick={() => handleToggleLock(p)}
+                            disabled={savingRules}
+                            onClick={() => void handleToggleLock(p)}
                             aria-label={`Toggle manual price lock for ${p.name}`}
-                            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-semibold ${
+                            className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-semibold disabled:opacity-50 ${
                               locked
                                 ? 'border-amber-300 bg-amber-50 text-amber-900'
                                 : 'border-gray-300 bg-white text-gray-700 hover:bg-gray-50'

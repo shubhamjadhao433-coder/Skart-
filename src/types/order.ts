@@ -75,12 +75,32 @@ export interface Order {
   serverVerified?: boolean;
   shippingMethodId?: string;
   shippingMethodName?: string;
+  isMixedSupplierCart?: boolean;
+  shipments?: Array<{
+    shipmentKey: string;
+    supplierId: string;
+    supplierLabel: string;
+    fulfilmentKind: 'cjdropshipping' | 'domestic_verified' | 'domestic_unverified';
+    shippingChargeInr: number;
+    estimatedDeliveryLabel: string;
+    carrierLabel: string;
+    prepaidOnly: boolean;
+  }>;
   paymentMethod: PaymentMethod;
   paymentStatus:
     | 'Pending Verification'
     | 'Verified Paid'
     | 'Cash on Delivery'
+    | 'Payment Failed'
+    | 'Refund Pending'
+    | 'Partially Refunded'
+    | 'Refunded'
     | 'Draft — Pending Server Verification';
+  paymentId?: string;
+  razorpayOrderId?: string;
+  razorpayPaymentId?: string;
+  refundStatus?: 'none' | 'initiated' | 'processed' | 'failed';
+  supplierFulfilmentStatus?: 'blocked_unpaid' | 'awaiting_server_review' | 'not_applicable';
   upiId?: string;
   status: OrderStatus;
   estimatedDeliveryRange: string;
@@ -133,4 +153,6 @@ export interface CartPricingBreakdown {
   amountToFreeDelivery: number;
   codHandlingFee: number;
   grandTotal: number;
+  /** True when at least one cart item has an unverified/unknown actual shipping cost. */
+  hasUnverifiedShipping?: boolean;
 }

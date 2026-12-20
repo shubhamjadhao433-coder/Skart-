@@ -12,6 +12,7 @@ import {
   type VariantPricingBreakdown,
 } from '../../utils/pricingRules.ts';
 import { isValidExchangeRate } from '../currencyConversionService.ts';
+import { isDemoSupplierRecord } from './supplierEligibility.ts';
 
 export type CjImportStatus =
   | 'IMPORTING'
@@ -396,6 +397,22 @@ export function planCjProductImport(input: CjImportPlanInput): CjImportPlanResul
   const supplierId = (input.supplierId || 'cjdropshipping').trim().toLowerCase() || 'cjdropshipping';
   const detail = input.detail;
   const warnings: string[] = [];
+
+  if (isDemoSupplierRecord({ supplierId })) {
+    return {
+      ok: false,
+      status: 'IMPORT_FAILED',
+      productId: '',
+      supplierProductId: '',
+      mappingId: '',
+      warnings,
+      error: `Demo reference supplier "${supplierId}" cannot be assigned to a real CJdropshipping product. Use "cjdropshipping".`,
+      deduplicatedVariantCount: 0,
+      isUpdate: false,
+      variantDocs: [],
+      imageAttribution: [],
+    };
+  }
 
   if (!detail || !detail.productId?.trim()) {
     return {
@@ -835,6 +852,7 @@ export function planCjProductImport(input: CjImportPlanInput): CjImportPlanResul
  * Legacy seeded products without `publicationStatus` remain visible only when `isActive === true` and `sellingPrice > 0`.
  */
 export function isProductVisibleOnStorefront(data: Record<string, unknown>): boolean {
+  if (data.isDemoData === true) return false;
   if (data.isActive !== true) return false;
   const pubStatus = typeof data.publicationStatus === 'string' ? data.publicationStatus : undefined;
   if (pubStatus === 'DRAFT' || pubStatus === 'ARCHIVED') return false;

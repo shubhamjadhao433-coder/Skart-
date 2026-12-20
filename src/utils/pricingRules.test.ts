@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   applyPriceRounding,
   calculateRuleBasedPrice,
+  calculateVariantPricingBreakdown,
   createDefaultAdminPricingRules,
   isProductManualPriceLocked,
   loadAdminPricingRules,
@@ -167,5 +168,105 @@ test('MOCK: pricing rules persist, reload with exchange rate timestamp, and rese
   assert.equal(loaded.defaultRule.otherCostsInr, 65);
 
   const reset = resetAdminPricingRules(storage);
-  assert.equal(reset.usdToInrRate, 85);
+  assert.equal(reset.usdToInrRate, 0);
 });
+
+test('MOCK: centralized Firestore pricing rules validation, normalization, and serialization enforce safe bounds', async () => {
+  const {
+    normalizeAdminPricingRulesDoc,
+    serializeAdminPricingRulesForFirestore,
+    validatePricingRulesForSave,
+  } = await import('./pricingRules.ts');
+
+  const unconfigured = createDefaultAdminPricingRules('');
+  assert.equal(unconfigured.usdToInrRate, 0);
+  assert.equal(validatePricingRulesForSave(unconfigured).ok, true);
+
+  const negativeFx = { ...unconfigured, usdToInrRate: -5 };
+  assert.equal(validatePricingRulesForSave(negativeFx).ok, false);
+
+  const badMarginPct = {
+    ...unconfigured,
+    defaultRule: { ...unconfigured.defaultRule, minProfitMarginPct: 95 },
+  };
+  assert.equal(validatePricingRulesForSave(badMarginPct).ok, false);
+
+  const normalized = normalizeAdminPricingRulesDoc({
+    usdToInrRate: -10,
+    exchangeRateUpdatedAtIso: '2026-12-20T00:00:00.000Z',
+    defaultRule: { mode: 'invalid_mode', roundingRule: 'invalid', shippingCostInr: -50, minProfitMarginPct: 120 },
+    lockedProductIds: ['p1', 'p1', '', 'p2'],
+  });
+  assert.equal(normalized.usdToInrRate, 0);
+  assert.equal(normalized.assumeFreeShipping, false);
+  assert.equal(normalized.defaultRule.mode, 'percentage');
+  assert.equal(normalized.defaultRule.roundingRule, 'nearest_9');
+  assert.equal(normalized.defaultRule.shippingCostInr, 0);
+  assert.equal(normalized.defaultRule.minProfitMarginPct, 80);
+  assert.deepEqual(normalized.lockedProductIds, ['p1', 'p2']);
+
+  const serialized = serializeAdminPricingRulesForFirestore({
+    ...unconfigured,
+    usdToInrRate: 85.25,
+    exchangeRateUpdatedAtIso: '2026-12-20T00:00:00.000Z',
+    categoryRules: { electronics: { percentageMarkup: 40, fixedMarkupInr: undefined } },
+    productOverrides: {
+      p_valid: { sellingPrice: 1299.4, compareAtPrice: 1000, locked: true, updatedAtIso: '2026-12-20T00:00:00.000Z' },
+      p_zero: { sellingPrice: 0, compareAtPrice: 0, locked: true, updatedAtIso: '2026-12-20T00:00:00.000Z' },
+    },
+    lockedProductIds: ['p_valid'],
+  });
+  assert.equal(serialized.usdToInrRate, 85.25);
+  assert.equal(serialized.productOverrides.p_valid.sellingPrice, 1299);
+  assert.equal(serialized.productOverrides.p_valid.compareAtPrice, 1299);
+  assert.equal('p_zero' in serialized.productOverrides, false);
+  assert.equal('fixedMarkupInr' in serialized.categoryRules.electronics, false);
+});
+
+test('MOCK: invalid or cleared FX rate blocks automatic pricing and variant pricing while keeping existing selling price', () => {
+  const storage = createMockStorage();
+  const rules = createDefaultAdminPricingRules('2026-12-20T00:00:00.000Z');
+  rules.usdToInrRate = 0; // explicitly cleared / invalid
+  saveAdminPricingRules(rules, storage);
+
+  const reloaded = loadAdminPricingRules(storage);
+  assert.equal(reloaded.usdToInrRate, 0);
+
+  const blocked = calculateRuleBasedPrice({
+    supplierCostUsd: 2.13,
+    existingSellingPrice: 799,
+    rules: reloaded,
+  });
+  assert.equal(blocked.valid, false);
+  assert.equal(blocked.fxRateValid, false);
+  assert.equal(blocked.convertedSupplierCostInr, null);
+  assert.equal(blocked.landedCostInr, null);
+  assert.equal(blocked.sellingPrice, 799); // preserves existing price
+
+  // Variant pricing breakdown with valid rate computes suggestedSellingPriceInr cleanly
+  reloaded.usdToInrRate = 84;
+  reloaded.defaultRule.mode = 'percentage';
+  reloaded.defaultRule.percentageMarkup = 50;
+  reloaded.defaultRule.shippingCostInr = 150;
+  reloaded.defaultRule.otherCostsInr = 40;
+  reloaded.defaultRule.minProfitMarginInr = 150;
+  reloaded.defaultRule.minProfitMarginPct = 20;
+  reloaded.defaultRule.roundingRule = 'nearest_9';
+
+  // $2.13 * 84 = 178.92 + 150 + 40 = 368.92 landed
+  // +50% = 553.38 -> nearest_9 = 559
+  const variantBd = calculateVariantPricingBreakdown({
+    supplierCost: 2.13,
+    currency: 'USD',
+    categoryId: 'electronics',
+    rules: reloaded,
+  });
+  assert.equal(variantBd.fxRateValid, true);
+  assert.equal(variantBd.originalSupplierCostUsd, 2.13);
+  assert.equal(variantBd.convertedSupplierCostInr, 178.92);
+  assert.equal(variantBd.totalLandedCostInr, 368.92);
+  assert.equal(variantBd.effectiveSellingPriceInr, 0);
+  assert.equal(variantBd.suggestedSellingPriceInr, 559);
+  assert.equal(variantBd.estimatedGrossProfitInr, 190.08);
+});
+

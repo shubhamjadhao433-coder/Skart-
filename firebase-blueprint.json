@@ -259,6 +259,108 @@
         "checkedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["supplierId", "productId", "SKU", "originCountry", "destinationCountry", "verificationStatus", "checkedAt"]
+    },
+    "PricingRulesSettings": {
+      "title": "PricingRulesSettings",
+      "description": "Centralized admin-only pricing settings document (/settings/pricing_rules). Never readable by customers.",
+      "type": "object",
+      "properties": {
+        "version": { "type": "number" },
+        "usdToInrRate": { "type": "number" },
+        "exchangeRateUpdatedAtIso": { "type": "string", "maxLength": 64 },
+        "assumeFreeShipping": { "type": "boolean" },
+        "defaultRule": { "type": "object" },
+        "categoryRules": { "type": "object" },
+        "productOverrides": { "type": "object" },
+        "lockedProductIds": { "type": "array" },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["version", "usdToInrRate", "assumeFreeShipping", "defaultRule", "categoryRules", "productOverrides", "lockedProductIds", "updatedAt"]
+    },
+    "ShippingConfigSettings": {
+      "title": "ShippingConfigSettings",
+      "description": "India-wide delivery zones, domestic/CJ shipping rates, and per-supplier shipping override rules (/settings/shipping_config).",
+      "type": "object",
+      "properties": {
+        "indiaWideEnabled": { "type": "boolean" },
+        "requireStrictPincodeAllowlist": { "type": "boolean" },
+        "serviceableIndiaRegions": { "type": "array" },
+        "blockedStates": { "type": "array" },
+        "blockedPincodes": { "type": "array" },
+        "domesticShippingRateInr": { "type": "number" },
+        "domesticFreeShippingThresholdInr": { "type": ["number", "null"] },
+        "remoteAreaSurchargeInr": { "type": "number" },
+        "remoteAreaExtraDays": { "type": "number" },
+        "domesticEstimatedDaysMin": { "type": "number" },
+        "domesticEstimatedDaysMax": { "type": "number" },
+        "cjShippingEnabled": { "type": "boolean" },
+        "cjRequireVerifiedQuote": { "type": "boolean" },
+        "cjFlatShippingRateInr": { "type": ["number", "null"] },
+        "cjEstimatedDaysMin": { "type": "number" },
+        "cjEstimatedDaysMax": { "type": "number" },
+        "supplierShippingOverrides": { "type": "object" },
+        "updatedAtIso": { "type": "string", "maxLength": 64 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["indiaWideEnabled", "requireStrictPincodeAllowlist", "serviceableIndiaRegions", "domesticShippingRateInr", "cjShippingEnabled", "cjRequireVerifiedQuote", "updatedAt"]
+    },
+    "Payment": {
+      "title": "Payment",
+      "description": "Server-verified Razorpay payment record (no secrets or supplier costs). Customer reads own docs only; admin reads all; client writes forbidden.",
+      "type": "object",
+      "properties": {
+        "paymentId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "orderId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "customerUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "razorpayOrderId": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "razorpayPaymentId": { "type": ["string", "null"], "maxLength": 100 },
+        "amountInr": { "type": "number" },
+        "amountPaise": { "type": "number" },
+        "refundedAmountInr": { "type": "number" },
+        "currency": { "type": "string", "enum": ["INR"] },
+        "status": { "type": "string", "enum": ["created", "authorized", "captured", "failed", "refund_pending", "partially_refunded", "refunded"] },
+        "orderStatus": { "type": "string", "enum": ["awaiting_payment", "confirmed", "failed", "refund_pending", "partially_refunded", "refunded"] },
+        "supplierFulfilmentStatus": { "type": "string", "enum": ["blocked_unpaid", "awaiting_server_review", "not_applicable"] },
+        "mode": { "type": "string", "enum": ["test", "live"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["paymentId", "orderId", "customerUid", "razorpayOrderId", "amountInr", "amountPaise", "currency", "status", "orderStatus", "mode", "createdAt", "updatedAt"]
+    },
+    "Refund": {
+      "title": "Refund",
+      "description": "Admin-only Razorpay refund tracking record. Client writes forbidden.",
+      "type": "object",
+      "properties": {
+        "refundId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "razorpayRefundId": { "type": ["string", "null"], "maxLength": 100 },
+        "paymentId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "orderId": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "amountInr": { "type": "number" },
+        "amountPaise": { "type": "number" },
+        "currency": { "type": "string", "enum": ["INR"] },
+        "status": { "type": "string", "enum": ["initiated", "processed", "failed"] },
+        "reason": { "type": "string", "maxLength": 240 },
+        "initiatedByUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "idempotencyKey": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["refundId", "paymentId", "orderId", "amountInr", "amountPaise", "currency", "status", "reason", "initiatedByUid", "idempotencyKey", "createdAt", "updatedAt"]
+    },
+    "WebhookEvent": {
+      "title": "WebhookEvent",
+      "description": "Immutable idempotency log for processed Razorpay webhook event IDs (admin read only; client writes forbidden).",
+      "type": "object",
+      "properties": {
+        "eventId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "eventType": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "paymentId": { "type": ["string", "null"], "maxLength": 80 },
+        "orderId": { "type": ["string", "null"], "maxLength": 80 },
+        "processedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["eventId", "eventType", "processedAt"]
     }
   },
   "firestore": {
@@ -276,7 +378,7 @@
     "/orders/{orderId}/items/{itemId}": { "description": "Normalized order line items subcollection." },
     "/shippingMethods/{methodId}": { "description": "Public shipping lane configs." },
     "/pincodeRules/{pincode}": { "description": "Public PIN code serviceability & COD rules." },
-    "/settings/{settingId}": { "description": "Admin-controlled global COD policy and storefront settings." },
+    "/settings/{settingId}": { "description": "Admin-controlled global COD policy, storefront settings, India-wide shipping config (/settings/shipping_config), and strictly admin-only pricing rules (/settings/pricing_rules)." },
     "/supplierCredentials/{supplierId}": { "schema": { "$ref": "#/entities/SupplierCredentialRef" }, "description": "Admin-only Secret Manager references (no plaintext secrets)." },
     "/productSupplierMappings/{mappingId}": { "schema": { "$ref": "#/entities/ProductSupplierMapping" }, "description": "Admin-only multi-supplier priority mappings." },
     "/inventory/{inventoryId}": { "schema": { "$ref": "#/entities/InventoryRecord" }, "description": "Admin-only supplier stock levels." },
@@ -285,6 +387,9 @@
     "/cjAuthState/{docId}": { "description": "Server-only CJdropshipping access/refresh token cache (all client reads/writes denied)." },
     "/supplierSyncMeta/{supplierId}": { "description": "Admin-readable supplier sync timestamps and non-secret connection status (server writes only)." },
     "/supplierCategories/{categoryId}": { "description": "Admin-only mapped external supplier category records." },
-    "/supplierShippingQuotes/{quoteId}": { "schema": { "$ref": "#/entities/SupplierShippingQuote" }, "description": "Admin-only verified CJ India shipping availability and freight quotes." }
+    "/supplierShippingQuotes/{quoteId}": { "schema": { "$ref": "#/entities/SupplierShippingQuote" }, "description": "Admin-only verified CJ India shipping availability and freight quotes." },
+    "/payments/{paymentId}": { "schema": { "$ref": "#/entities/Payment" }, "description": "Server-verified Razorpay payment records (customer reads own only; admin reads all; client writes denied)." },
+    "/refunds/{refundId}": { "schema": { "$ref": "#/entities/Refund" }, "description": "Admin-only Razorpay refund records (client writes denied)." },
+    "/webhookEvents/{eventId}": { "schema": { "$ref": "#/entities/WebhookEvent" }, "description": "Admin-only Razorpay webhook idempotency records (client writes denied)." }
   }
 }

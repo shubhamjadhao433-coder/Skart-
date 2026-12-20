@@ -305,6 +305,28 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidPricingRulesSettings(data) {
+      return data.version == 1
+        && data.usdToInrRate is number && data.usdToInrRate >= 0 && data.usdToInrRate <= 10000
+        && (!('exchangeRateUpdatedAtIso' in data) || (data.exchangeRateUpdatedAtIso is string && data.exchangeRateUpdatedAtIso.size() <= 64))
+        && data.assumeFreeShipping == false
+        && data.defaultRule is map
+        && data.defaultRule.mode in ['percentage', 'fixed', 'margin_floor']
+        && data.defaultRule.fixedMarkupInr is number && data.defaultRule.fixedMarkupInr >= 0 && data.defaultRule.fixedMarkupInr <= 1000000
+        && data.defaultRule.percentageMarkup is number && data.defaultRule.percentageMarkup >= 0 && data.defaultRule.percentageMarkup <= 1000
+        && data.defaultRule.minProfitMarginInr is number && data.defaultRule.minProfitMarginInr >= 0 && data.defaultRule.minProfitMarginInr <= 1000000
+        && data.defaultRule.minProfitMarginPct is number && data.defaultRule.minProfitMarginPct >= 0 && data.defaultRule.minProfitMarginPct <= 80
+        && data.defaultRule.shippingCostInr is number && data.defaultRule.shippingCostInr >= 0 && data.defaultRule.shippingCostInr <= 100000
+        && data.defaultRule.otherCostsInr is number && data.defaultRule.otherCostsInr >= 0 && data.defaultRule.otherCostsInr <= 100000
+        && data.defaultRule.compareAtBufferPct is number && data.defaultRule.compareAtBufferPct >= 0 && data.defaultRule.compareAtBufferPct <= 300
+        && data.defaultRule.roundingRule in ['none', 'nearest_1', 'nearest_9', 'nearest_99']
+        && data.categoryRules is map && data.categoryRules.size() <= 50
+        && data.productOverrides is map && data.productOverrides.size() <= 500
+        && isStringListBounded(data.lockedProductIds, 500)
+        && (!('updatedBy' in data) || (data.updatedBy is string && data.updatedBy.size() <= 128))
+        && data.updatedAt is timestamp;
+    }
+
     function isValidStorefrontSettings(data) {
       return data.storeName is string && data.storeName.size() >= 2 && data.storeName.size() <= 80
         && (!('tagline' in data) || (data.tagline is string && data.tagline.size() <= 160))
@@ -319,6 +341,28 @@ service cloud.firestore {
         && (!('privacyPolicySummary' in data) || (data.privacyPolicySummary is string && data.privacyPolicySummary.size() <= 2000))
         && (!('termsSummary' in data) || (data.termsSummary is string && data.termsSummary.size() <= 2000))
         && (!('banners' in data) || (data.banners is list && data.banners.size() <= 10))
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidShippingConfigSettings(data) {
+      return data.indiaWideEnabled is bool
+        && data.requireStrictPincodeAllowlist is bool
+        && isStringListBounded(data.serviceableIndiaRegions, 40)
+        && isStringListBounded(data.blockedStates, 40)
+        && isStringListBounded(data.blockedPincodes, 500)
+        && data.domesticShippingRateInr is number && data.domesticShippingRateInr >= 0 && data.domesticShippingRateInr <= 50000
+        && (data.domesticFreeShippingThresholdInr == null || (data.domesticFreeShippingThresholdInr is number && data.domesticFreeShippingThresholdInr >= 0 && data.domesticFreeShippingThresholdInr <= 1000000))
+        && data.remoteAreaSurchargeInr is number && data.remoteAreaSurchargeInr >= 0 && data.remoteAreaSurchargeInr <= 10000
+        && data.remoteAreaExtraDays is number && data.remoteAreaExtraDays >= 0 && data.remoteAreaExtraDays <= 30
+        && data.domesticEstimatedDaysMin is number && data.domesticEstimatedDaysMin >= 1 && data.domesticEstimatedDaysMin <= 60
+        && data.domesticEstimatedDaysMax is number && data.domesticEstimatedDaysMax >= data.domesticEstimatedDaysMin && data.domesticEstimatedDaysMax <= 90
+        && data.cjShippingEnabled is bool
+        && data.cjRequireVerifiedQuote is bool
+        && (data.cjFlatShippingRateInr == null || (data.cjFlatShippingRateInr is number && data.cjFlatShippingRateInr >= 0 && data.cjFlatShippingRateInr <= 50000))
+        && data.cjEstimatedDaysMin is number && data.cjEstimatedDaysMin >= 1 && data.cjEstimatedDaysMin <= 90
+        && data.cjEstimatedDaysMax is number && data.cjEstimatedDaysMax >= data.cjEstimatedDaysMin && data.cjEstimatedDaysMax <= 120
+        && data.supplierShippingOverrides is map && data.supplierShippingOverrides.size() <= 50
+        && (!('updatedAtIso' in data) || (data.updatedAtIso is string && data.updatedAtIso.size() <= 64))
         && data.updatedAt is timestamp;
     }
 
@@ -640,14 +684,19 @@ service cloud.firestore {
     }
 
     match /settings/{settingId} {
-      allow get: if isValidId(settingId) && settingId in ['cod_policy', 'storefront'];
+      allow get: if isValidId(settingId) && (
+        settingId in ['cod_policy', 'storefront', 'shipping_config'] ||
+        (settingId == 'pricing_rules' && isAdmin())
+      );
       allow list: if isAdmin();
       allow create, update: if isAdmin()
         && isValidId(settingId)
         && incoming().updatedAt == request.time
         && (
           (settingId == 'cod_policy' && isValidCodPolicySettings(incoming())) ||
-          (settingId == 'storefront' && isValidStorefrontSettings(incoming()))
+          (settingId == 'storefront' && isValidStorefrontSettings(incoming())) ||
+          (settingId == 'shipping_config' && isValidShippingConfigSettings(incoming())) ||
+          (settingId == 'pricing_rules' && isValidPricingRulesSettings(incoming()))
         );
       allow delete: if false;
     }
@@ -703,6 +752,26 @@ service cloud.firestore {
           && get(/databases/$(database)/documents/orders/$(orderId)).data.orderStatus == 'pending_verification';
         allow update, delete: if isAdmin();
       }
+    }
+
+    // ------------------------------------------------------------------
+    // Payments, Refunds & Webhook Events (SERVER-WRITTEN ONLY)
+    // Client writes are strictly denied to prevent status or amount spoofing.
+    // ------------------------------------------------------------------
+    match /payments/{paymentId} {
+      allow get: if isValidId(paymentId) && isSignedIn() && (existing().customerUid == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (resource.data.customerUid == request.auth.uid || isAdmin());
+      allow create, update, delete: if false;
+    }
+
+    match /refunds/{refundId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
+    }
+
+    match /webhookEvents/{eventId} {
+      allow get, list: if isAdmin();
+      allow create, update, delete: if false;
     }
   }
 }

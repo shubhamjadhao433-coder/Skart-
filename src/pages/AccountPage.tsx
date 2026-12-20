@@ -1,6 +1,7 @@
 import { FormEvent, useEffect, useState } from 'react';
 import {
   CheckCircle2,
+  CreditCard,
   Database,
   LogOut,
   Package,
@@ -9,6 +10,8 @@ import {
 } from 'lucide-react';
 import { Breadcrumb } from '../components/Breadcrumb';
 import { useStore } from '../context/StoreContext';
+import { fetchCustomerPayments } from '../services/payment/razorpayClient';
+import type { PublicPaymentRecord } from '../types/paymentGateway';
 import { formatInr, validateIndianPincode } from '../utils/commerce';
 
 type AuthTab = 'login' | 'register' | 'forgot';
@@ -57,6 +60,8 @@ export function AccountPage() {
   const [editCity, setEditCity] = useState('');
   const [editState, setEditState] = useState('');
   const [editPincode, setEditPincode] = useState('');
+  const [payments, setPayments] = useState<PublicPaymentRecord[]>([]);
+  const [paymentsLoading, setPaymentsLoading] = useState(false);
 
   useEffect(() => {
     if (currentUser) {
@@ -68,6 +73,28 @@ export function AccountPage() {
       setEditPincode(currentUser.defaultAddress?.pincode ?? '');
     }
   }, [currentUser]);
+
+  useEffect(() => {
+    let active = true;
+    if (!firebaseUser) {
+      setPayments([]);
+      return;
+    }
+    setPaymentsLoading(true);
+    fetchCustomerPayments()
+      .then((rows) => {
+        if (active) setPayments(rows);
+      })
+      .catch(() => {
+        if (active) setPayments([]);
+      })
+      .finally(() => {
+        if (active) setPaymentsLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [firebaseUser]);
 
   const handleGoogleSignIn = async () => {
     setAuthError('');
@@ -381,6 +408,52 @@ export function AccountPage() {
                           </button>
                         )}
                       </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </section>
+
+            <section className="rounded-2xl border border-gray-200 bg-white p-6">
+              <div className="flex items-center gap-2">
+                <CreditCard className="h-4 w-4 text-[#7C3AED]" aria-hidden="true" />
+                <h2 className="font-heading text-lg font-bold text-[#111827]">Payment History</h2>
+              </div>
+              <p className="mt-1 text-xs text-gray-500">
+                Server-verified Razorpay transactions linked strictly to your account.
+              </p>
+              {paymentsLoading ? (
+                <p className="mt-4 text-xs text-gray-500">Loading payment records…</p>
+              ) : payments.length === 0 ? (
+                <p className="mt-4 rounded-xl bg-[#F3F4F6] px-4 py-6 text-center text-xs text-gray-600">
+                  No online payment transactions recorded for this account yet.
+                </p>
+              ) : (
+                <div className="mt-4 space-y-3">
+                  {payments.map((p) => (
+                    <div
+                      key={p.paymentId}
+                      className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-gray-200 p-4 text-sm"
+                    >
+                      <div className="min-w-0">
+                        <p className="tabular-nums font-heading text-sm font-bold text-[#111827]">
+                          {p.paymentId} · Order {p.orderId}
+                        </p>
+                        <p className="mt-0.5 font-mono text-[11px] text-gray-500">
+                          {p.razorpayPaymentId ?? p.razorpayOrderId}
+                        </p>
+                        <p className="mt-0.5 text-xs capitalize text-gray-600">
+                          Status: {p.status.replace('_', ' ')}
+                          {p.refundedAmountInr > 0
+                            ? ` · Refunded ${formatInr(p.refundedAmountInr)}`
+                            : ''}
+                          {' · '}
+                          {new Date(p.createdAtIso).toLocaleString('en-IN')}
+                        </p>
+                      </div>
+                      <span className="tabular-nums font-heading text-base font-bold text-[#111827]">
+                        {formatInr(p.amountInr)}
+                      </span>
                     </div>
                   ))}
                 </div>

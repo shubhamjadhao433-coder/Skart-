@@ -1,9 +1,22 @@
-import { useEffect, useMemo, useState } from 'react';
-import { SlidersHorizontal, X } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { QueryDocumentSnapshot } from 'firebase/firestore';
+import { AlertCircle, Loader2, RefreshCw, SlidersHorizontal, X } from 'lucide-react';
 import { Breadcrumb } from '../components/Breadcrumb';
 import { ProductCard } from '../components/ProductCard';
 import { useStore } from '../context/StoreContext';
-import type { CategorySlug, CollectionTag, ProductFilterState, SortOption } from '../types/product';
+import { fetchCatalogPageFromFirestore } from '../services/firestoreCatalogService';
+import type {
+  CategorySlug,
+  CollectionTag,
+  Product,
+  ProductFilterState,
+  SortOption,
+} from '../types/product';
+import {
+  buildCatalogQueryKey,
+  DEFAULT_CATALOG_PAGE_SIZE,
+  mergeUniqueProducts,
+} from '../utils/catalogPagination';
 import { filterAndSortProducts, formatInr } from '../utils/commerce';
 
 const PRICE_PRESETS: Array<{ label: string; min: number | null; max: number | null }> = [
@@ -15,7 +28,7 @@ const PRICE_PRESETS: Array<{ label: string; min: number | null; max: number | nu
 ];
 
 export function ProductListingPage() {
-  const { categories, products, catalogSource, searchQuery, navigate } = useStore();
+  const { categories, products: bootProducts, searchQuery, navigate } = useStore();
 
   const [mobileFiltersOpen, setMobileFiltersOpen] = useState(false);
 
@@ -30,6 +43,15 @@ export function ProductListingPage() {
     inStockOnly: false,
     sortBy: 'featured',
   });
+
+  // Scalable cursor-based Firestore pagination state keyed by (category, sortBy)
+  const [pagedProducts, setPagedProducts] = useState<Product[]>([]);
+  const [cursor, setCursor] = useState<QueryDocumentSnapshot | null>(null);
+  const [hasMore, setHasMore] = useState(false);
+  const [pageLoading, setPageLoading] = useState(true);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const [pageError, setPageError] = useState<string | null>(null);
+  const activeQueryKeyRef = useRef<string>('');
 
   useEffect(() => {
     const params = new URLSearchParams(searchQuery);
@@ -50,7 +72,82 @@ export function ProductListingPage() {
     }));
   }, [searchQuery, categories]);
 
-  const filteredProducts = useMemo(() => filterAndSortProducts(products, filters), [products, filters]);
+  const queryKey = useMemo(
+    () => buildCatalogQueryKey({ category: filters.category, sortBy: filters.sortBy }),
+    [filters.category, filters.sortBy]
+  );
+
+  const loadInitialPage = useCallback(async () => {
+    const requestKey = buildCatalogQueryKey({
+      category: filters.category,
+      sortBy: filters.sortBy,
+    });
+    activeQueryKeyRef.current = requestKey;
+    setPageLoading(true);
+    setPageError(null);
+    setPagedProducts([]);
+    setCursor(null);
+    setHasMore(false);
+
+    const res = await fetchCatalogPageFromFirestore({
+      pageSize: DEFAULT_CATALOG_PAGE_SIZE,
+      category: filters.category,
+      sortBy: filters.sortBy,
+      cursor: null,
+    });
+
+    if (activeQueryKeyRef.current !== requestKey) return;
+
+    if (res.source === 'error') {
+      setPageError(res.errorMessage ?? 'Unable to load products from the catalogue.');
+      setPageLoading(false);
+      return;
+    }
+
+    setPagedProducts(mergeUniqueProducts([], res.products));
+    setCursor(res.nextCursor);
+    setHasMore(res.hasMore);
+    setPageLoading(false);
+  }, [filters.category, filters.sortBy]);
+
+  useEffect(() => {
+    void loadInitialPage();
+  }, [loadInitialPage]);
+
+  const handleLoadMore = useCallback(async () => {
+    if (loadingMore || !hasMore || !cursor) return;
+    const requestKey = queryKey;
+    setLoadingMore(true);
+    setPageError(null);
+
+    const res = await fetchCatalogPageFromFirestore({
+      pageSize: DEFAULT_CATALOG_PAGE_SIZE,
+      category: filters.category,
+      sortBy: filters.sortBy,
+      cursor,
+    });
+
+    if (activeQueryKeyRef.current !== requestKey) {
+      setLoadingMore(false);
+      return;
+    }
+
+    if (res.source === 'error') {
+      setPageError(res.errorMessage ?? 'Unable to load more products right now.');
+      setLoadingMore(false);
+      return;
+    }
+
+    setPagedProducts((prev) => mergeUniqueProducts(prev, res.products));
+    setCursor(res.nextCursor);
+    setHasMore(res.hasMore);
+    setLoadingMore(false);
+  }, [cursor, filters.category, filters.sortBy, hasMore, loadingMore, queryKey]);
+
+  const filteredProducts = useMemo(
+    () => filterAndSortProducts(pagedProducts, filters),
+    [pagedProducts, filters]
+  );
 
   const activeCategoryObj =
     filters.category !== 'all' ? categories.find((c) => c.slug === filters.category) : undefined;
@@ -106,6 +203,11 @@ export function ProductListingPage() {
           placeholder="Filter by keyword..."
           className="mt-2 w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm text-[#111827] focus:border-[#7C3AED] focus:outline-none"
         />
+        {hasMore && filters.search.trim() !== '' && (
+          <p className="mt-1.5 text-[11px] text-gray-500">
+            Searching loaded items ({pagedProducts.length}). Load more below to scan additional pages.
+          </p>
+        )}
       </div>
 
       {/* Category Filter */}
@@ -122,10 +224,12 @@ export function ProductListingPage() {
             }`}
           >
             <span>All Categories</span>
-            <span className="tabular-nums text-xs text-gray-500">{products.length}</span>
+            <span className="tabular-nums text-xs text-gray-500">
+              {filters.category === 'all' ? pagedProducts.length : bootProducts.length}
+              {hasMore && filters.category === 'all' ? '+' : ''}
+            </span>
           </button>
           {categories.map((cat) => {
-            const count = products.filter((p) => p.category === cat.slug).length;
             const active = filters.category === cat.slug;
             return (
               <button
@@ -139,7 +243,6 @@ export function ProductListingPage() {
                 }`}
               >
                 <span>{cat.name}</span>
-                <span className="tabular-nums text-xs text-gray-500">{count}</span>
               </button>
             );
           })}
@@ -241,10 +344,18 @@ export function ProductListingPage() {
         <div>
           <h1 className="font-heading text-3xl font-bold text-[#111827]">{pageTitle}</h1>
           <p className="mt-1 text-sm text-gray-600">
-            <span className="tabular-nums font-semibold text-[#111827]">{filteredProducts.length}</span>{' '}
-            {filteredProducts.length === 1 ? 'product' : 'products'}
-            {filters.maxPrice !== null ? ` · up to ${formatInr(filters.maxPrice)}` : ''}
-            {catalogSource === 'error' ? ' · Unable to reach catalogue right now' : ''}
+            {pageLoading ? (
+              'Loading catalogue…'
+            ) : (
+              <>
+                <span className="tabular-nums font-semibold text-[#111827]">
+                  {filteredProducts.length}
+                </span>{' '}
+                {filteredProducts.length === 1 ? 'product' : 'products'} shown
+                {hasMore ? ' (more available)' : ''}
+                {filters.maxPrice !== null ? ` · up to ${formatInr(filters.maxPrice)}` : ''}
+              </>
+            )}
           </p>
         </div>
 
@@ -307,33 +418,99 @@ export function ProductListingPage() {
         </aside>
 
         {/* Product Grid */}
-        <div className="lg:col-span-9">
-          {filteredProducts.length === 0 ? (
-            <div className="rounded-xl border border-gray-200 bg-white px-6 py-16 text-center">
-              <h2 className="font-heading text-xl font-semibold text-[#111827]">
-                {products.length === 0 ? 'No products available yet.' : 'No matching products found'}
-              </h2>
-              <p className="mx-auto mt-2 max-w-md text-sm text-gray-600">
-                {products.length === 0
-                  ? 'Products will appear here when they are added to the catalogue.'
-                  : 'Try broadening your price range, switching categories, or clearing your search keywords.'}
-              </p>
-              {hasActiveFilters && (
-                <button
-                  type="button"
-                  onClick={resetFilters}
-                  className="mt-6 rounded-lg bg-[#7C3AED] px-6 py-2.5 text-sm font-semibold text-white hover:bg-[#6D28D9]"
-                >
-                  Reset Filters
-                </button>
-              )}
+        <div className="lg:col-span-9 space-y-8">
+          {pageError && (
+            <div
+              role="alert"
+              className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-red-200 bg-red-50 px-5 py-4 text-sm text-red-800"
+            >
+              <div className="flex items-start gap-2.5">
+                <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-red-600" aria-hidden="true" />
+                <span>{pageError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => void (pagedProducts.length > 0 ? handleLoadMore() : loadInitialPage())}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-red-300 bg-white px-3.5 py-1.5 text-xs font-semibold text-red-800 hover:bg-red-100"
+              >
+                <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Retry</span>
+              </button>
             </div>
-          ) : (
-            <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 xl:grid-cols-3">
-              {filteredProducts.map((product) => (
-                <ProductCard key={product.id} product={product} />
+          )}
+
+          {pageLoading ? (
+            <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 xl:grid-cols-3" aria-busy="true">
+              {Array.from({ length: 6 }).map((_, idx) => (
+                <div
+                  key={idx}
+                  className="h-80 animate-pulse rounded-xl border border-gray-200 bg-white"
+                />
               ))}
             </div>
+          ) : filteredProducts.length === 0 && !pageError ? (
+            <div className="rounded-xl border border-gray-200 bg-white px-6 py-16 text-center">
+              <h2 className="font-heading text-xl font-semibold text-[#111827]">
+                {pagedProducts.length === 0
+                  ? 'No products available yet.'
+                  : 'No matching products found'}
+              </h2>
+              <p className="mx-auto mt-2 max-w-md text-sm text-gray-600">
+                {pagedProducts.length === 0
+                  ? 'Published products will appear here once added to the catalogue.'
+                  : hasMore
+                    ? 'No matches in the loaded batch yet. Try loading more products or broadening your filters.'
+                    : 'Try broadening your price range, switching categories, or clearing your search keywords.'}
+              </p>
+              <div className="mt-6 flex flex-wrap justify-center gap-3">
+                {hasMore && (
+                  <button
+                    type="button"
+                    disabled={loadingMore}
+                    onClick={() => void handleLoadMore()}
+                    className="inline-flex items-center gap-2 rounded-lg border border-gray-300 bg-white px-5 py-2.5 text-sm font-semibold text-[#111827] hover:bg-gray-50 disabled:opacity-60"
+                  >
+                    {loadingMore && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
+                    <span>{loadingMore ? 'Loading…' : 'Load More Products'}</span>
+                  </button>
+                )}
+                {hasActiveFilters && (
+                  <button
+                    type="button"
+                    onClick={resetFilters}
+                    className="rounded-lg bg-[#7C3AED] px-6 py-2.5 text-sm font-semibold text-white hover:bg-[#6D28D9]"
+                  >
+                    Reset Filters
+                  </button>
+                )}
+              </div>
+            </div>
+          ) : (
+            <>
+              <div className="grid grid-cols-1 gap-6 sm:grid-cols-2 xl:grid-cols-3">
+                {filteredProducts.map((product) => (
+                  <ProductCard key={product.id} product={product} />
+                ))}
+              </div>
+
+              {hasMore && (
+                <div className="flex flex-col items-center gap-2 pt-2">
+                  <button
+                    type="button"
+                    disabled={loadingMore}
+                    onClick={() => void handleLoadMore()}
+                    data-testid="plp-load-more-button"
+                    className="inline-flex items-center gap-2 rounded-lg bg-[#111827] px-7 py-3 text-sm font-semibold text-white transition-colors hover:bg-[#7C3AED] disabled:opacity-60"
+                  >
+                    {loadingMore && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
+                    <span>{loadingMore ? 'Loading more products…' : 'Load More Products'}</span>
+                  </button>
+                  <p className="text-xs text-gray-500">
+                    Showing <span className="tabular-nums font-medium">{pagedProducts.length}</span> loaded product{pagedProducts.length === 1 ? '' : 's'} · page size {DEFAULT_CATALOG_PAGE_SIZE}
+                  </p>
+                </div>
+              )}
+            </>
           )}
         </div>
       </div>

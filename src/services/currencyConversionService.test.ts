@@ -77,3 +77,57 @@ test('Currency conversion service: computeLandedPricingBreakdown blocks auto pri
   assert.equal(blocked.totalLandedCostInr, null);
   assert.equal(blocked.estimatedGrossProfitInr, null);
 });
+
+test('Currency conversion service: converts $2.13 USD consistently across exchange rates without hardcoding ₹90', () => {
+  const at8350 = convertUsdToInr(2.13, 83.5, 2);
+  assert.equal(at8350.ok, true);
+  assert.equal(at8350.inrAmount, 177.86); // 2.13 * 83.5 = 177.855 -> 177.86
+
+  const at86 = convertUsdToInr(2.13, 86, 2);
+  assert.equal(at86.ok, true);
+  assert.equal(at86.inrAmount, 183.18);
+
+  const bd = computeLandedPricingBreakdown({
+    supplierCost: 2.13,
+    supplierCurrency: 'USD',
+    usdToInrRate: 83.5,
+    shippingCostUsd: 3.5, // 3.5 * 83.5 = 292.25
+    otherCostsInr: 45,
+    sellingPriceInr: 899,
+  });
+
+  assert.equal(bd.fxRateValid, true);
+  assert.equal(bd.autoPricingBlocked, false);
+  assert.equal(bd.originalSupplierCostUsd, 2.13);
+  assert.equal(bd.convertedSupplierCostInr, 177.86);
+  assert.equal(bd.shippingSource, 'verified_usd_converted');
+  assert.equal(bd.shippingCostInr, 292.25);
+  assert.equal(bd.otherCostsInr, 45);
+  assert.equal(bd.totalLandedCostInr, 515.11);
+  assert.equal(bd.sellingPriceInr, 899);
+  assert.equal(bd.estimatedGrossProfitInr, 383.89);
+  assert.equal(bd.grossMarginPct, 42.7);
+});
+
+test('Currency conversion service: rejects UNKNOWN currencies and blocks USD shipping when FX rate is invalid', () => {
+  const unknown = convertAmountToInr(15, 'EUR', 85);
+  assert.equal(unknown.ok, false);
+  assert.equal(unknown.sourceCurrency, 'UNKNOWN');
+  assert.equal(unknown.inrAmount, null);
+
+  const missingShipFx = computeLandedPricingBreakdown({
+    supplierCost: 100,
+    supplierCurrency: 'INR',
+    usdToInrRate: null,
+    shippingCostUsd: 2.5,
+    otherCostsInr: 20,
+    sellingPriceInr: 599,
+  });
+
+  assert.equal(missingShipFx.fxRateValid, false);
+  assert.equal(missingShipFx.shippingSource, 'fx_blocked');
+  assert.equal(missingShipFx.shippingCostInr, null);
+  assert.equal(missingShipFx.totalLandedCostInr, null);
+  assert.equal(missingShipFx.autoPricingBlocked, true);
+});
+

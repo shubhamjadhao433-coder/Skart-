@@ -67,7 +67,35 @@ import {
   type CjImportPlanResult,
   type ImageImportStatus,
   type ProductPublicationStatus,
+  type SourceImageAttribution,
 } from './suppliers/cjProductImport';
+import {
+  classifySupplierVerification,
+  isCjSupplier,
+  isDemoSupplierRecord,
+} from './suppliers/supplierEligibility';
+import {
+  REAL_CJ_SUPPLIER_ID,
+  buildRealCjSupplierSeedRecord,
+} from './suppliers/supplierAssignment';
+import {
+  mergeRetriedImageAttribution,
+  normalizeCjImageMimeType,
+  validateVariantForActivation,
+} from './suppliers/variantActivation';
+import {
+  createDefaultAdminPricingRules,
+  normalizeAdminPricingRulesDoc,
+  serializeAdminPricingRulesForFirestore,
+  setCachedAdminPricingRules,
+  validatePricingRulesForSave,
+  type AdminPricingRulesState,
+} from '../utils/pricingRules';
+import {
+  DEFAULT_SHIPPING_CONFIG_SETTINGS,
+  type ShippingConfigSettings,
+  type SupplierShippingOverrideConfig,
+} from './shipping/shippingEngine';
 
 function tsToIso(val: unknown): string {
   if (val && typeof val === 'object' && 'toDate' in val && typeof (val as { toDate: () => Date }).toDate === 'function') {
@@ -96,7 +124,10 @@ export interface AdminDashboardSnapshot {
   shippingMethods: ShippingMethod[];
   pincodeRules: PincodeRule[];
   codSettings: AdminCodSettings;
+  shippingConfig: ShippingConfigSettings;
   storeSettings: StorefrontSettings;
+  pricingRules: AdminPricingRulesState;
+  pricingRulesExists: boolean;
   errors: string[];
   loadedAt: string;
 }
@@ -493,7 +524,9 @@ export async function fetchAdminDashboardData(): Promise<AdminDashboardSnapshot>
     shippingMethods,
     pincodeRules,
     codSettings,
+    shippingConfig,
     storeSettings,
+    pricingRulesResult,
   ] = await Promise.all([
     safe(
       'products',
@@ -814,6 +847,55 @@ export async function fetchAdminDashboardData(): Promise<AdminDashboardSnapshot>
       DEFAULT_ADMIN_COD_SETTINGS
     ),
     safe(
+      'settings/shipping_config',
+      async () => {
+        const snap = await getDoc(doc(db, 'settings', 'shipping_config'));
+        if (!snap.exists()) return DEFAULT_SHIPPING_CONFIG_SETTINGS;
+        const s = snap.data();
+        return {
+          ...DEFAULT_SHIPPING_CONFIG_SETTINGS,
+          indiaWideEnabled: s.indiaWideEnabled !== false,
+          requireStrictPincodeAllowlist: s.requireStrictPincodeAllowlist === true,
+          serviceableIndiaRegions: Array.isArray(s.serviceableIndiaRegions)
+            ? s.serviceableIndiaRegions.map(String)
+            : ['ALL'],
+          blockedStates: Array.isArray(s.blockedStates) ? s.blockedStates.map(String) : [],
+          blockedPincodes: Array.isArray(s.blockedPincodes) ? s.blockedPincodes.map(String) : [],
+          domesticShippingRateInr:
+            typeof s.domesticShippingRateInr === 'number' ? s.domesticShippingRateInr : 79,
+          domesticFreeShippingThresholdInr:
+            typeof s.domesticFreeShippingThresholdInr === 'number'
+              ? s.domesticFreeShippingThresholdInr
+              : null,
+          remoteAreaSurchargeInr:
+            typeof s.remoteAreaSurchargeInr === 'number' ? s.remoteAreaSurchargeInr : 40,
+          remoteAreaExtraDays:
+            typeof s.remoteAreaExtraDays === 'number' ? s.remoteAreaExtraDays : 2,
+          domesticEstimatedDaysMin:
+            typeof s.domesticEstimatedDaysMin === 'number' ? s.domesticEstimatedDaysMin : 3,
+          domesticEstimatedDaysMax:
+            typeof s.domesticEstimatedDaysMax === 'number' ? s.domesticEstimatedDaysMax : 6,
+          cjShippingEnabled: s.cjShippingEnabled !== false,
+          cjRequireVerifiedQuote: s.cjRequireVerifiedQuote === true,
+          cjFlatShippingRateInr:
+            typeof s.cjFlatShippingRateInr === 'number' ? s.cjFlatShippingRateInr : null,
+          cjEstimatedDaysMin:
+            typeof s.cjEstimatedDaysMin === 'number' ? s.cjEstimatedDaysMin : 8,
+          cjEstimatedDaysMax:
+            typeof s.cjEstimatedDaysMax === 'number' ? s.cjEstimatedDaysMax : 15,
+          supplierShippingOverrides:
+            s.supplierShippingOverrides && typeof s.supplierShippingOverrides === 'object'
+              ? (s.supplierShippingOverrides as Record<string, SupplierShippingOverrideConfig>)
+              : {},
+          updatedAt:
+            typeof s.updatedAtIso === 'string'
+              ? s.updatedAtIso
+              : tsToIso(s.updatedAt),
+        } as ShippingConfigSettings;
+      },
+      DEFAULT_SHIPPING_CONFIG_SETTINGS
+    ),
+    safe(
       'settings/storefront',
       async () => {
         const snap = await getDoc(doc(db, 'settings', 'storefront'));
@@ -821,7 +903,14 @@ export async function fetchAdminDashboardData(): Promise<AdminDashboardSnapshot>
       },
       DEFAULT_STOREFRONT_SETTINGS
     ),
+    safe(
+      'settings/pricing_rules',
+      async () => fetchPricingRulesFromFirestore(),
+      { rules: createDefaultAdminPricingRules(''), exists: false }
+    ),
   ]);
+
+  setCachedAdminPricingRules(pricingRulesResult.rules);
 
   return {
     products,
@@ -842,10 +931,61 @@ export async function fetchAdminDashboardData(): Promise<AdminDashboardSnapshot>
     shippingMethods,
     pincodeRules,
     codSettings,
+    shippingConfig,
     storeSettings,
+    pricingRules: pricingRulesResult.rules,
+    pricingRulesExists: pricingRulesResult.exists,
     errors,
     loadedAt: new Date().toISOString(),
   };
+}
+
+/**
+ * Fetches centralized admin-only pricing rules from Firestore `/settings/pricing_rules`.
+ * Never falls back to browser localStorage or invents a hardcoded FX rate.
+ */
+export async function fetchPricingRulesFromFirestore(): Promise<{
+  rules: AdminPricingRulesState;
+  exists: boolean;
+}> {
+  if (!auth.currentUser) {
+    throw new Error('Verified administrator sign-in is required to read pricing rules.');
+  }
+  const snap = await getDoc(doc(db, 'settings', 'pricing_rules'));
+  if (!snap.exists()) {
+    return {
+      rules: createDefaultAdminPricingRules(''),
+      exists: false,
+    };
+  }
+  const normalized = normalizeAdminPricingRulesDoc(snap.data() as Record<string, unknown>);
+  return {
+    rules: normalized,
+    exists: true,
+  };
+}
+
+/**
+ * Saves centralized admin-only pricing rules to Firestore `/settings/pricing_rules`.
+ * Validates values strictly, writes with serverTimestamp(), and updates the reactive in-memory cache.
+ */
+export async function savePricingRulesToFirestore(
+  rules: AdminPricingRulesState
+): Promise<AdminPricingRulesState> {
+  if (!auth.currentUser) {
+    throw new Error('Verified administrator sign-in is required to save pricing rules.');
+  }
+  const validation = validatePricingRulesForSave(rules);
+  if (!validation.ok) {
+    throw new Error(validation.error || 'Invalid pricing rules configuration.');
+  }
+  const clean = serializeAdminPricingRulesForFirestore(rules);
+  await setDoc(doc(db, 'settings', 'pricing_rules'), {
+    ...clean,
+    updatedAt: serverTimestamp(),
+  });
+  setCachedAdminPricingRules(clean);
+  return clean;
 }
 
 /**
@@ -980,6 +1120,12 @@ export async function saveAdminProduct(
     supplierId: product.supplierId.slice(0, 80),
     supplierRefLabel: product.supplierRefLabel.slice(0, 120),
     fulfilmentTypeLabel: product.fulfilmentTypeLabel.slice(0, 80),
+    ...(product.supplierProductId ? { supplierProductId: product.supplierProductId.slice(0, 120) } : {}),
+    ...(product.supplierSKU ? { supplierSKU: product.supplierSKU.slice(0, 120) } : {}),
+    ...(product.importStatus ? { importStatus: product.importStatus } : {}),
+    ...(Array.isArray(product.sourceImageAttribution) && product.sourceImageAttribution.length > 0
+      ? { sourceImageAttribution: product.sourceImageAttribution.slice(0, 20) }
+      : {}),
     supportedShippingMethodIds: product.supportedShippingMethodIds.slice(0, 10),
     returnWindowDays: Math.max(0, Math.min(90, Math.round(product.returnWindowDays || 7))),
     estimatedDaysMin: Math.max(1, Math.round(product.estimatedDaysMin || 3)),
@@ -1098,8 +1244,27 @@ export async function updateProductVariantAdmin(
     supplierCost?: number;
     sellingPrice?: number | null;
     isActive?: boolean;
-  }
+  },
+  variantSnapshot?: Pick<
+    AdminProductVariantRecord,
+    | 'variantId'
+    | 'productId'
+    | 'supplierVariantId'
+    | 'supplierSKU'
+    | 'supplierCost'
+    | 'currency'
+    | 'stockStatus'
+  >
 ): Promise<void> {
+  if (!variantId || !variantId.trim()) {
+    throw new Error('Variant ID is required to update variant status.');
+  }
+  if (updates.isActive === true && variantSnapshot) {
+    const check = validateVariantForActivation(variantSnapshot);
+    if (!check.valid) {
+      throw new Error(check.blockers[0] || 'This variant is invalid and cannot be activated.');
+    }
+  }
   const payload: Record<string, unknown> = {
     updatedAt: serverTimestamp(),
   };
@@ -1115,6 +1280,8 @@ export async function updateProductVariantAdmin(
   if (typeof updates.isActive === 'boolean') {
     payload.isActive = updates.isActive;
   }
+  // Targeted update preserves supplierVariantId, supplierSKU, supplierCost (unless passed),
+  // stockStatus, verifiedStock, shippingStatus, and image mappings untouched.
   await updateDoc(doc(db, 'productVariants', variantId), payload);
 }
 
@@ -1128,10 +1295,14 @@ export async function tryUploadCjImagesToStorage(params: {
   imageUrls: string[];
   idToken: string;
   maxImages?: number;
+  storageEntityId?: string;
 }): Promise<Record<string, { finalUrl: string; status: ImageImportStatus; error?: string }>> {
   const result: Record<string, { finalUrl: string; status: ImageImportStatus; error?: string }> = {};
-  const entityId = buildImportedProductId('cjdropshipping', params.cjProductId);
+  const entityId =
+    params.storageEntityId?.trim() ||
+    buildImportedProductId('cjdropshipping', params.cjProductId);
   const targets = Array.from(new Set(params.imageUrls.filter(Boolean))).slice(0, params.maxImages ?? 6);
+  const ALLOWED_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/avif']);
 
   for (let i = 0; i < targets.length; i += 1) {
     const url = targets[i];
@@ -1149,17 +1320,22 @@ export async function tryUploadCjImagesToStorage(params: {
     for (let attempt = 0; attempt < 3; attempt += 1) {
       try {
         const blob = await fetchCjImageViaProxy({ url, idToken: params.idToken });
-        if (!blob.type.startsWith('image/') || blob.size === 0 || blob.size >= 5 * 1024 * 1024) {
+        const normalizedType = normalizeCjImageMimeType(blob.type);
+        if (!ALLOWED_TYPES.has(normalizedType) || blob.size === 0 || blob.size >= 5 * 1024 * 1024) {
           result[url] = {
             finalUrl: url,
             status: 'failed',
-            error: 'Invalid image type or size from proxy.',
+            error: !ALLOWED_TYPES.has(normalizedType)
+              ? `Unsupported image type from proxy (${normalizedType || 'unknown'}).`
+              : blob.size === 0
+                ? 'Downloaded image was empty.'
+                : 'Image exceeds the 5 MB Storage upload limit.',
           };
           succeeded = true; // terminal validation failure, do not retry
           break;
         }
-        const ext = blob.type.split('/')[1]?.replace('jpeg', 'jpg') || 'jpg';
-        const file = new File([blob], `cj-${i + 1}.${ext}`, { type: blob.type });
+        const ext = normalizedType.split('/')[1]?.replace('jpeg', 'jpg') || 'jpg';
+        const file = new File([blob], `cj-${i + 1}.${ext}`, { type: normalizedType });
         const uploaded = await uploadCatalogImage('products', entityId, file);
         result[url] = {
           finalUrl: uploaded.downloadUrl,
@@ -1168,7 +1344,13 @@ export async function tryUploadCjImagesToStorage(params: {
         succeeded = true;
         break;
       } catch (err) {
-        lastError = redactCjSecrets(err instanceof Error ? err.message : 'Storage upload failed').slice(0, 140);
+        const code =
+          typeof err === 'object' && err !== null && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+            ? (err as { code: string }).code
+            : '';
+        const baseMsg = err instanceof Error ? err.message : 'Storage upload failed';
+        const combined = code && !baseMsg.includes(code) ? `${baseMsg} (${code})` : baseMsg;
+        lastError = redactCjSecrets(combined).slice(0, 180);
         if (attempt < 2) {
           await new Promise((r) => setTimeout(r, 500 * Math.pow(2, attempt)));
         }
@@ -1184,6 +1366,77 @@ export async function tryUploadCjImagesToStorage(params: {
     }
   }
   return result;
+}
+
+/**
+ * Retries failed or source-preserved CJ source image uploads for an already-imported
+ * product and persists ONLY `images`, `sourceImageAttribution`, and `updatedAt` to
+ * `products/{productId}`. Never modifies prices, supplier IDs, publication status,
+ * inventory, or unrelated products.
+ */
+export async function retryProductSourceImages(params: {
+  productId: string;
+  cjProductId: string;
+  currentImages: AdminProductImage[];
+  currentAttribution: SourceImageAttribution[];
+  targetUrls?: string[];
+  idToken?: string;
+}): Promise<{
+  images: AdminProductImage[];
+  sourceImageAttribution: SourceImageAttribution[];
+  uploadedCount: number;
+  failedCount: number;
+}> {
+  const token = params.idToken ?? (await auth.currentUser?.getIdToken());
+  if (!token) {
+    throw new Error('Verified admin sign-in required to retry image uploads.');
+  }
+
+  const candidateUrls =
+    params.targetUrls && params.targetUrls.length > 0
+      ? params.targetUrls
+      : params.currentAttribution
+          .filter((a) => a.status === 'failed' || a.status === 'source_preserved')
+          .map((a) => a.sourceUrl);
+
+  const uniqueUrls = Array.from(new Set(candidateUrls.filter(Boolean)));
+  if (uniqueUrls.length === 0) {
+    return {
+      images: params.currentImages,
+      sourceImageAttribution: params.currentAttribution,
+      uploadedCount: 0,
+      failedCount: 0,
+    };
+  }
+
+  const retryResults = await tryUploadCjImagesToStorage({
+    cjProductId: params.cjProductId || params.productId,
+    storageEntityId: params.productId,
+    imageUrls: uniqueUrls,
+    idToken: token,
+    maxImages: uniqueUrls.length,
+  });
+
+  const merged = mergeRetriedImageAttribution(
+    params.currentImages,
+    params.currentAttribution,
+    retryResults
+  );
+
+  await updateDoc(doc(db, 'products', params.productId), {
+    images: merged.images.slice(0, 12).map((img, i) => ({
+      id: img.id || `img_${i + 1}`,
+      type: img.type === 'artwork' ? 'artwork' : 'photo',
+      src: img.src ?? '',
+      artworkKey: img.artworkKey ?? '',
+      alt: (img.alt || '').slice(0, 160),
+      cropClass: img.cropClass ?? '',
+    })),
+    sourceImageAttribution: merged.sourceImageAttribution.slice(0, 20),
+    updatedAt: serverTimestamp(),
+  });
+
+  return merged;
 }
 
 /**
@@ -1381,6 +1634,20 @@ export async function saveAdminSupplier(
   isNew: boolean
 ): Promise<void> {
   const safeId = sanitizeFirestoreDocId(supplier.supplierId || `sup-${slugifyText(supplier.supplierName)}`);
+  // Always keep external API status honest until real server credentials are connected
+  const safeIntegrationStatus =
+    supplier.integrationStatus === 'connected' ? 'configured_inactive' : supplier.integrationStatus;
+  const classification = classifySupplierVerification({
+    supplierId: safeId,
+    adapterKey: supplier.adapterKey,
+    integrationStatus: safeIntegrationStatus,
+    supportsCod: supplier.supportsCod,
+  });
+  const safeSupportsCod = classification.codAllowedBySupplier;
+  const safePaymentMethods = safeSupportsCod
+    ? supplier.supportedPaymentMethods.slice(0, 10)
+    : supplier.supportedPaymentMethods.filter((m) => m !== 'cod').slice(0, 10);
+
   const payload = {
     supplierId: safeId,
     name: supplier.supplierName.trim().slice(0, 120),
@@ -1388,12 +1655,10 @@ export async function saveAdminSupplier(
     type: supplier.adapterKey,
     adapterKey: supplier.adapterKey,
     status: supplier.status || (supplier.isActive ? 'active' : 'disabled'),
-    // Always keep external API status honest until real server credentials are connected
-    integrationStatus:
-      supplier.integrationStatus === 'connected' ? 'configured_inactive' : supplier.integrationStatus,
+    integrationStatus: safeIntegrationStatus,
     supportedCountries: supplier.supportedCountries.slice(0, 60),
-    supportedPaymentMethods: supplier.supportedPaymentMethods.slice(0, 10),
-    supportsCod: Boolean(supplier.supportsCod),
+    supportedPaymentMethods: safePaymentMethods.length > 0 ? safePaymentMethods : ['upi'],
+    supportsCod: safeSupportsCod,
     warehouseCountry: (supplier.warehouseCountry.trim().toUpperCase() || 'IN').slice(0, 4),
     isActive: Boolean(supplier.isActive),
     updatedAt: serverTimestamp(),
@@ -1609,20 +1874,38 @@ export async function toggleAdminSupplierActive(supplierId: string, isActive: bo
   });
 }
 
+export async function registerRealCjSupplierInFirestore(diag?: {
+  status?: string | null;
+  hasCjApiKey?: boolean | null;
+  liveProductApisStatusLabel?: string | null;
+} | null): Promise<void> {
+  const existing = await getDoc(doc(db, 'suppliers', REAL_CJ_SUPPLIER_ID));
+  if (existing.exists()) return;
+  const seed = buildRealCjSupplierSeedRecord(diag);
+  await saveAdminSupplier(seed, true);
+}
+
 export async function saveAdminSupplierProductMapping(
   mapping: Omit<AdminSupplierProductRecord, 'updatedAtIso'>
 ): Promise<void> {
   const safeId = sanitizeFirestoreDocId(mapping.supplierProductId || `sp_${mapping.productId}`);
+  const safeSupplierId = sanitizeFirestoreDocId(mapping.supplierId);
+  const blockCodForSku =
+    isCjSupplier(safeSupplierId, null) || isDemoSupplierRecord({ supplierId: safeSupplierId });
   await setDoc(doc(db, 'supplierProducts', safeId), {
     supplierProductId: safeId,
     productId: sanitizeFirestoreDocId(mapping.productId),
-    supplierId: sanitizeFirestoreDocId(mapping.supplierId),
+    supplierId: safeSupplierId,
     supplierSKU: mapping.supplierSKU.trim().slice(0, 120),
     supplierCost: Math.max(0, Number(mapping.supplierCost) || 0),
     supplierVariantId: mapping.supplierVariantId.trim().slice(0, 120),
     wholesaleCurrency: mapping.wholesaleCurrency === 'USD' ? 'USD' : 'INR',
     stockQuantity: Math.max(0, Math.round(Number(mapping.stockQuantity) || 0)),
-    codSupportedBySupplierSku: Boolean(mapping.codSupportedBySupplierSku),
+    codSupportedBySupplierSku: blockCodForSku ? false : Boolean(mapping.codSupportedBySupplierSku),
+    ...(mapping.externalProductId
+      ? { externalProductId: mapping.externalProductId.trim().slice(0, 120) }
+      : {}),
+    ...(mapping.externalSKU ? { externalSKU: mapping.externalSKU.trim().slice(0, 120) } : {}),
     updatedAt: serverTimestamp(),
   });
 }
@@ -1669,6 +1952,117 @@ export async function saveCodPolicySettings(settings: AdminCodSettings): Promise
     blockedSupplierIds: settings.blockedSupplierIds.slice(0, 40),
     updatedAt: serverTimestamp(),
   });
+}
+
+export async function saveShippingConfigSettings(
+  settings: ShippingConfigSettings
+): Promise<ShippingConfigSettings> {
+  const domMin = Math.max(1, Math.min(60, Math.round(Number(settings.domesticEstimatedDaysMin) || 3)));
+  const domMax = Math.max(domMin, Math.min(90, Math.round(Number(settings.domesticEstimatedDaysMax) || 6)));
+  const cjMin = Math.max(1, Math.min(90, Math.round(Number(settings.cjEstimatedDaysMin) || 8)));
+  const cjMax = Math.max(cjMin, Math.min(120, Math.round(Number(settings.cjEstimatedDaysMax) || 15)));
+
+  const cleanRegions = Array.from(
+    new Set(
+      (settings.serviceableIndiaRegions ?? [])
+        .map((r) => String(r).trim().slice(0, 40))
+        .filter(Boolean)
+    )
+  ).slice(0, 40);
+
+  const cleanBlockedStates = Array.from(
+    new Set(
+      (settings.blockedStates ?? [])
+        .map((s) => String(s).trim().slice(0, 60))
+        .filter(Boolean)
+    )
+  ).slice(0, 40);
+
+  const cleanBlockedPincodes = Array.from(
+    new Set(
+      (settings.blockedPincodes ?? [])
+        .map((p) => String(p).trim())
+        .filter((p) => /^[1-8]\d{5}$/.test(p))
+    )
+  ).slice(0, 500);
+
+  const cleanOverrides: Record<string, SupplierShippingOverrideConfig> = {};
+  for (const [rawKey, ov] of Object.entries(settings.supplierShippingOverrides ?? {}).slice(0, 50)) {
+    const safeSupId = sanitizeFirestoreDocId(rawKey);
+    if (!safeSupId || !ov) continue;
+    const forceNoCod =
+      isCjSupplier(safeSupId, null) || isDemoSupplierRecord({ supplierId: safeSupId });
+    const oMin = Math.max(1, Math.min(90, Math.round(Number(ov.estimatedDaysMin) || domMin)));
+    const oMax = Math.max(oMin, Math.min(120, Math.round(Number(ov.estimatedDaysMax) || domMax)));
+    cleanOverrides[safeSupId] = {
+      supplierId: safeSupId,
+      supplierLabel: (ov.supplierLabel ?? safeSupId).trim().slice(0, 80),
+      enabled: ov.enabled !== false,
+      shippingRateInr:
+        typeof ov.shippingRateInr === 'number' && Number.isFinite(ov.shippingRateInr) && ov.shippingRateInr >= 0
+          ? Math.min(50000, Math.round(ov.shippingRateInr))
+          : null,
+      freeAboveInr:
+        typeof ov.freeAboveInr === 'number' && Number.isFinite(ov.freeAboveInr) && ov.freeAboveInr > 0
+          ? Math.min(1000000, Math.round(ov.freeAboveInr))
+          : null,
+      estimatedDaysMin: oMin,
+      estimatedDaysMax: oMax,
+      serviceableRegions: Array.isArray(ov.serviceableRegions)
+        ? ov.serviceableRegions.map((r) => String(r).trim().slice(0, 40)).filter(Boolean).slice(0, 20)
+        : ['ALL'],
+      supportsCod: forceNoCod ? false : ov.supportsCod !== false,
+      ...(ov.note ? { note: String(ov.note).trim().slice(0, 240) } : {}),
+    };
+  }
+
+  const normalized: ShippingConfigSettings = {
+    indiaWideEnabled: Boolean(settings.indiaWideEnabled),
+    requireStrictPincodeAllowlist: Boolean(settings.requireStrictPincodeAllowlist),
+    serviceableIndiaRegions: cleanRegions.length > 0 ? cleanRegions : ['ALL'],
+    blockedStates: cleanBlockedStates,
+    blockedPincodes: cleanBlockedPincodes,
+    domesticShippingRateInr: Math.max(
+      0,
+      Math.min(50000, Math.round(Number(settings.domesticShippingRateInr) || 0))
+    ),
+    domesticFreeShippingThresholdInr:
+      typeof settings.domesticFreeShippingThresholdInr === 'number' &&
+      Number.isFinite(settings.domesticFreeShippingThresholdInr) &&
+      settings.domesticFreeShippingThresholdInr > 0
+        ? Math.min(1000000, Math.round(settings.domesticFreeShippingThresholdInr))
+        : null,
+    remoteAreaSurchargeInr: Math.max(
+      0,
+      Math.min(10000, Math.round(Number(settings.remoteAreaSurchargeInr) || 0))
+    ),
+    remoteAreaExtraDays: Math.max(
+      0,
+      Math.min(30, Math.round(Number(settings.remoteAreaExtraDays) || 0))
+    ),
+    domesticEstimatedDaysMin: domMin,
+    domesticEstimatedDaysMax: domMax,
+    cjShippingEnabled: Boolean(settings.cjShippingEnabled),
+    cjRequireVerifiedQuote: Boolean(settings.cjRequireVerifiedQuote),
+    cjFlatShippingRateInr:
+      typeof settings.cjFlatShippingRateInr === 'number' &&
+      Number.isFinite(settings.cjFlatShippingRateInr) &&
+      settings.cjFlatShippingRateInr >= 0
+        ? Math.min(50000, Math.round(settings.cjFlatShippingRateInr))
+        : null,
+    cjEstimatedDaysMin: cjMin,
+    cjEstimatedDaysMax: cjMax,
+    supplierShippingOverrides: cleanOverrides,
+    updatedAt: new Date().toISOString(),
+  };
+
+  await setDoc(doc(db, 'settings', 'shipping_config'), {
+    ...normalized,
+    updatedAtIso: normalized.updatedAt,
+    updatedAt: serverTimestamp(),
+  });
+
+  return normalized;
 }
 
 export async function saveShippingMethodRule(method: ShippingMethod): Promise<void> {
